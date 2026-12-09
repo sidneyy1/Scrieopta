@@ -38,7 +38,7 @@ local GAMES = {
 	[127888232241302] = { -- Anime Pixel Legends (FairsGames) - UniverseId 10774764208
 		name = "Anime Pixel Legends",
 		universeId = 10774764208,
-		file = "Anime Pixel Legends/main.lua?v=farm3",
+		file = "Anime Pixel Legends/main.lua?v=speed1",
 	},
 	-- Example for the next game:
 	-- [1234567890] = {
