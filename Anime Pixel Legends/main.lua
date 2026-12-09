@@ -31,6 +31,9 @@
 	Tab 5  Session : identifiers, module load state, unload
 	Tab 6  Boss Rush: hourly auto run - start "bijuu" 1-10, auto-continue each win,
 	         bank the pile on clear (beast egg), wait out the 3600s rest, repeat.
+	Tab 7  Farm     : pick one mode to farm - Infinite Floors, Boss Raid (boss +
+	         difficulty), or Story (stage + difficulty). The rush leaves any
+	         active story run / raid before it starts.
 
 	Usage:
 	  loadstring(game:HttpGet("https://raw.githubusercontent.com/Rigu3l/Scrieopta/main/Anime%20Pixel%20Legends/main.lua"))()
@@ -82,6 +85,8 @@ local Field = req(ClientFolder, "Field")
 local Clock = req(ClientFolder, "Clock")
 local Sync = req(ClientFolder, "Sync")
 local BossRush = req(Shared, "BossRush")
+local Raid = req(Shared, "Raid")
+local Story = req(Shared, "Story")
 -- BannerUI and FX are already required by Client.UI at boot, so these are the live tables.
 local BannerUI = req(ClientFolder, "BannerUI")
 local FX = req(ClientFolder, "FX")
@@ -114,12 +119,20 @@ local CFG = {
 	syncShield = true,
 	busLog = false,
 	bossRush = false,
+	autoFarm = false,
+	farmMode = "infinite", -- "infinite" | "raid" | "story"
+	raidBoss = "raid_gun",
+	raidDiff = 1,
+	storyStage = 1,
+	storyDiff = 1,
 	menu = true,
 }
 
 local ULT_READY = 100 -- Special button gate in Client.UI before it fires
 
 local rushParagraph = nil -- Boss Rush status paragraph, assigned in the UI section
+local farmParagraph = nil -- Farm status paragraph, assigned in the UI section
+local storyStageParagraph = nil -- Selected story stage line, assigned in the UI section
 
 -- ---------------------------------------------------------------- remotes
 
@@ -154,10 +167,13 @@ end)
 
 -- Forward declarations: the boss-rush controller lives below attachBus, but
 -- onBattle (above it) answers rushwin / rushend, so these are declared here
--- and assigned in the controller block - never re-declared with `local`.
+-- and assigned in the controller blocks - never re-declared with `local`.
 local RUSH
 local callRush
 local refreshRushStatus
+local FARM
+local refreshFarmStatus
+local leaveActiveMode
 
 local BUS = {
 	mode = "idle",
@@ -224,6 +240,34 @@ local function onBattle(key, payload)
 		if type(payload) == "table" and tonumber(payload.run) then
 			BUS.wave = 1
 		end
+		if key == "defeat" and (BUS.mode == "raid" or BUS.mode == "story") then
+			-- The run failed; its raidend / storyend key follows with the
+			-- result. Unlock re-entry now, let the end key do the counting.
+			FARM.inRun = false
+			FARM.nextTryAt = os.clock() + 5
+			refreshFarmStatus()
+		end
+	elseif key == "raidend" and type(payload) == "table" then
+		FARM.inRun = false
+		if tostring(payload.result) == "win" then
+			FARM.wins = FARM.wins + 1
+		else
+			FARM.losses = FARM.losses + 1
+		end
+		FARM.lastMsg = "raid ended: " .. tostring(payload.result or "?")
+		FARM.nextTryAt = os.clock() + 2
+		refreshFarmStatus()
+	elseif key == "storyend" and type(payload) == "table" then
+		FARM.inRun = false
+		if payload.win then
+			FARM.wins = FARM.wins + 1
+		else
+			FARM.losses = FARM.losses + 1
+		end
+		FARM.lastMsg = "story stage " .. tostring(tonumber(payload.stage) or "?")
+			.. (payload.win and " cleared" or " failed")
+		FARM.nextTryAt = os.clock() + 2
+		refreshFarmStatus()
 	elseif key == "rushwin" and type(payload) == "table" then
 		-- A beast just fell; the server is holding the CONTINUE / QUIT choice
 		-- (15 s, then it banks by default). Answer at once, no waiting.
@@ -437,6 +481,13 @@ local function rushTryStart()
 		refreshRushStatus()
 		return false
 	end
+	-- A rush cannot start while a story run or a raid is active: leave the
+	-- farm first, wait for the mode to clear, then start the rush.
+	if BUS.mode == "story" or BUS.mode == "raid" then
+		RUSH.lastMsg = "leaving " .. BUS.mode .. " before the rush"
+		refreshRushStatus()
+		leaveActiveMode()
+	end
 	RUSH.nextTryAt = os.clock() + 30
 	local result = callRush("start", RUSH_ID)
 	if result and result.ok then
@@ -482,6 +533,325 @@ local function startRushLoop()
 					end
 				end
 				refreshRushStatus()
+			end
+			task.wait(1)
+		end
+	end)
+end
+
+-- ---------------------------------------------------------------- farm picker (infinite / raid / story)
+--
+-- Protocol, read out of the UPD3 dump (Shared/Raid, Shared/Story,
+-- Client/RaidUI, Client/StoryUI):
+--   * Infinite Floors is the default mode: endless waves, no entry remote.
+--     You are in it whenever no other mode flag is set (BUS.mode "idle").
+--   * Boss Raid: Raid:InvokeServer("create", diffIndex, bossKey) builds a
+--     solo lobby, then Raid:InvokeServer("start") begins the fight. The
+--     live boss list rotates (Raid.List, refreshed by the module itself):
+--     currently Gun Devil, Siege Golem, Twin Devils. Diffs are NORMAL (1),
+--     NIGHTMARE (2), ABYSS (3). "leave" quits. The run ends on bus key
+--     "raidend" {result = "win" | ..., boss, diff, time}.
+--   * Story: Story:InvokeServer("start", stageN, diffIndex) with diff
+--     NORMAL (1) / HARD (2); stages are Story.Stages (code "chapter-index",
+--     name, level). "leave" quits. The run ends on bus key "storyend"
+--     {stage, diff, win, ko, wave, gems, frags}. The loop repeats the same
+--     stage after each clear.
+--   * Leaving a mode is what frees the slot: a rush (or another mode) can
+--     only start once the active story run / raid is left.
+
+FARM = {
+	mode = "infinite",
+	inRun = false,
+	runs = 0,
+	wins = 0,
+	losses = 0,
+	lastMsg = "off",
+	nextTryAt = 0,
+}
+
+-- One Story / Raid remote call, same shape as callRush: the server answers
+-- {ok = true} or {ok = false, msg = "..."}; a refusal is a message.
+local function callModeRemote(remoteName, action, a, b)
+	local remote = Remote(remoteName)
+	if not remote then
+		FARM.lastMsg = remoteName .. " remote missing"
+		return nil
+	end
+	local ok, result = pcall(function()
+		return remote:InvokeServer(action, a, b)
+	end)
+	if not ok then
+		FARM.lastMsg = remoteName .. ":" .. action .. " failed: " .. tostring(result)
+		return nil
+	end
+	if type(result) == "table" and not result.ok and result.msg then
+		FARM.lastMsg = tostring(result.msg)
+		return result
+	end
+	return result
+end
+
+local function callStory(action, a, b)
+	return callModeRemote("Story", action, a, b)
+end
+
+local function callRaid(action, a, b)
+	return callModeRemote("Raid", action, a, b)
+end
+
+-- Leave whatever server-side run is active (story / raid) and wait for the
+-- mode flag to clear. Infinite has nothing to leave. Returns true when no
+-- story / raid run is active anymore.
+leaveActiveMode = function()
+	if BUS.mode == "story" then
+		callStory("leave")
+	elseif BUS.mode == "raid" then
+		callRaid("leave")
+	else
+		return true
+	end
+	for _ = 1, 20 do
+		if BUS.mode ~= "story" and BUS.mode ~= "raid" then
+			return true
+		end
+		task.wait(0.25)
+	end
+	return BUS.mode ~= "story" and BUS.mode ~= "raid"
+end
+
+local function farmModeName(key)
+	if key == "raid" then return "Boss Raid" end
+	if key == "story" then return "Story" end
+	return "Infinite Floors"
+end
+
+local function farmModeKey(name)
+	if type(name) == "string" then
+		local lower = string.lower(name)
+		if string.find(lower, "raid", 1, true) then return "raid" end
+		if string.find(lower, "story", 1, true) then return "story" end
+	end
+	return "infinite"
+end
+
+-- Raid boss list, live from the game's own rotation (Raid.List refreshes
+-- itself; currently Gun Devil / Siege Golem / Twin Devils).
+local function raidBossList()
+	if Raid and type(Raid.List) == "table" and #Raid.List > 0 then
+		return Raid.List
+	end
+	return { "raid_gun", "rb_golem", "rb_twin" }
+end
+
+local function raidBossName(key)
+	if Raid and type(Raid.Bosses) == "table" then
+		local boss = Raid.Bosses[key]
+		if boss and boss.name then return tostring(boss.name) end
+	end
+	return tostring(key)
+end
+
+local function raidBossOptions()
+	local options = {}
+	for _, key in ipairs(raidBossList()) do
+		table.insert(options, raidBossName(key))
+	end
+	return options
+end
+
+local function raidBossKey(displayName)
+	for _, key in ipairs(raidBossList()) do
+		if raidBossName(key) == displayName then
+			return key
+		end
+	end
+	return raidBossList()[1]
+end
+
+local function raidDiffOptions()
+	local options = {}
+	if Raid and type(Raid.Diffs) == "table" then
+		for _, diff in ipairs(Raid.Diffs) do
+			if diff and diff.name then
+				table.insert(options, tostring(diff.name))
+			end
+		end
+	end
+	if #options == 0 then
+		options = { "NORMAL", "NIGHTMARE", "ABYSS" }
+	end
+	return options
+end
+
+local function storyDiffOptions()
+	local options = {}
+	if Story and type(Story.Diffs) == "table" then
+		for _, diff in ipairs(Story.Diffs) do
+			if diff and diff.name then
+				table.insert(options, tostring(diff.name))
+			end
+		end
+	end
+	if #options == 0 then
+		options = { "NORMAL", "HARD" }
+	end
+	return options
+end
+
+local function storyMaxStage()
+	if Story and tonumber(Story.Count) then
+		return math.floor(tonumber(Story.Count))
+	end
+	return 65
+end
+
+local function storyStageText(n)
+	if Story and Story.Stage then
+		local stage = Story.Stage(n)
+		if stage then
+			return "STAGE " .. tostring(stage.code or n) .. "  " .. tostring(stage.name or "")
+				.. "  (Lv " .. tostring(stage.level or "?") .. ")"
+		end
+	end
+	return "Stage " .. tostring(n)
+end
+
+local function refreshStoryStageText()
+	if not storyStageParagraph then
+		return
+	end
+	storyStageParagraph:Set({
+		Title = "Stage",
+		Content = storyStageText(CFG.storyStage)
+			.. "\nDifficulty: " .. (storyDiffOptions()[CFG.storyDiff] or "NORMAL"),
+	})
+end
+
+refreshFarmStatus = function()
+	if not farmParagraph then
+		return
+	end
+	local lines = {
+		"farming: " .. farmModeName(CFG.farmMode)
+			.. (CFG.farmMode == "raid" and ("  -  " .. raidBossName(CFG.raidBoss)
+				.. " (" .. (raidDiffOptions()[CFG.raidDiff] or "?") .. ")") or "")
+			.. (CFG.farmMode == "story" and ("  -  " .. storyStageText(CFG.storyStage)) or "")
+			.. (FARM.inRun and "  -  IN RUN" or ""),
+		"this session: " .. tostring(FARM.runs) .. " runs, " .. tostring(FARM.wins) .. " wins, "
+			.. tostring(FARM.losses) .. " losses",
+		"last: " .. tostring(FARM.lastMsg),
+		(CFG.autoFarm and "" or "auto farm is off - combat toggles still work on their own"),
+	}
+	farmParagraph:Set({
+		Title = "Farm status",
+		Content = table.concat(lines, "\n"),
+	})
+end
+
+local function farmTryEnter()
+	if not CFG.autoFarm then
+		return false
+	end
+	if BUS.mode == "boss rush" or RUSH.phase == "running" then
+		return false -- boss rush owns the slot
+	end
+	if os.clock() < FARM.nextTryAt then
+		return false
+	end
+	if CFG.farmMode == "raid" then
+		if BUS.mode == "raid" then
+			FARM.inRun = true
+			CFG.autoUlt = true
+			CFG.autoTarget = true
+			return true
+		end
+		if BUS.mode == "story" then
+			leaveActiveMode()
+		end
+		FARM.nextTryAt = os.clock() + 10
+		local boss = CFG.raidBoss
+		if Raid and Raid.Boss then
+			boss = Raid.Boss(boss) or boss
+		end
+		local created = callRaid("create", CFG.raidDiff, boss)
+		if created and created.ok then
+			local started = callRaid("start")
+			if started and started.ok then
+				FARM.runs = FARM.runs + 1
+				FARM.inRun = true
+				FARM.lastMsg = "raid started: " .. raidBossName(boss)
+				CFG.autoUlt = true
+				CFG.autoTarget = true
+				refreshFarmStatus()
+				return true
+			end
+			FARM.lastMsg = "raid start refused"
+			callRaid("leave")
+			FARM.nextTryAt = os.clock() + 30
+		else
+			FARM.nextTryAt = os.clock() + 60
+		end
+	elseif CFG.farmMode == "story" then
+		if BUS.mode == "story" then
+			FARM.inRun = true
+			CFG.autoUlt = true
+			CFG.autoTarget = true
+			return true
+		end
+		if BUS.mode == "raid" then
+			leaveActiveMode()
+		end
+		FARM.nextTryAt = os.clock() + 10
+		local stage = math.clamp(math.floor(CFG.storyStage), 1, storyMaxStage())
+		local started = callStory("start", stage, CFG.storyDiff)
+		if started and started.ok then
+			FARM.runs = FARM.runs + 1
+			FARM.inRun = true
+			FARM.lastMsg = "story started: " .. storyStageText(stage)
+			CFG.autoUlt = true
+			CFG.autoTarget = true
+			refreshFarmStatus()
+			return true
+		end
+		FARM.nextTryAt = os.clock() + 60
+	else -- infinite floors: the default mode, no entry call; just be there
+		if BUS.mode == "story" or BUS.mode == "raid" then
+			leaveActiveMode()
+		end
+		FARM.inRun = (BUS.mode == "idle")
+		CFG.autoUlt = true
+		CFG.autoTarget = true
+		FARM.lastMsg = "farming infinite floors (wave " .. tostring(BUS.wave) .. ")"
+		refreshFarmStatus()
+		return true
+	end
+	refreshFarmStatus()
+	return false
+end
+
+local farmThread = nil
+
+local function startFarmLoop()
+	if farmThread then
+		return
+	end
+	farmThread = task.spawn(function()
+		while true do
+			if CFG.autoFarm then
+				if BUS.mode == "boss rush" or RUSH.phase == "running" then
+					-- Boss rush owns the slot; farm waits it out.
+				elseif BUS.mode == "raid" or BUS.mode == "story" then
+					-- Already in a run (manual or ours): fight it, do not re-enter.
+					FARM.inRun = true
+					CFG.autoUlt = true
+					CFG.autoTarget = true
+				elseif CFG.bossRush and rushRestLeft() == 0 then
+					-- A rush is due: hold the slot open for it instead of
+					-- starting a fresh farm run it would have to leave.
+				else
+					farmTryEnter()
+				end
+				refreshFarmStatus()
 			end
 			task.wait(1)
 		end
@@ -1063,6 +1433,7 @@ local SpeedTab = Window:CreateTab("Speed", 4483362458)
 local DebugTab = Window:CreateTab("Debug", 4483362458)
 local SessionTab = Window:CreateTab("Session", 4483362458)
 local BossRushTab = Window:CreateTab("Boss Rush", 4483362458)
+local FarmTab = Window:CreateTab("Farm", 4483362458)
 
 local function notify(title, content, duration)
     Rayfield:Notify({
@@ -1204,9 +1575,161 @@ BossRushTab:CreateParagraph({
         .. "beast (no 15 s wait), and sends \"leave\" when rushend arrives. A 10/10 "
         .. "clear banks the beast egg (it waits in PETS - hatch it there). The "
         .. "beasts then rest 3600 s; the loop reads rushClearAt from your player "
-        .. "data and starts the next run the moment the rest is over. While a run "
+        .. "data and starts the next run the moment the rest is over. Before a rush "
+        .. "starts it leaves any active story run or raid first, since a rush cannot "
+        .. "start while one is running. While a run "
         .. "is active it keeps Auto Ult and Auto Target on so the fight is handled "
         .. "by the Combat tab. If a run is lost it waits 60 s before trying again.",
+})
+
+----------------------------------------------------------------------
+-- Farm tab
+----------------------------------------------------------------------
+
+FarmTab:CreateSection("Where to farm")
+
+FarmTab:CreateToggle({
+    Name = "Auto Farm",
+    CurrentValue = CFG.autoFarm,
+    Flag = "autoFarm",
+    Callback = function(enabled)
+        CFG.autoFarm = enabled
+        if enabled then
+            startFarmLoop()
+            FARM.lastMsg = "auto farm on - " .. farmModeName(CFG.farmMode)
+            refreshFarmStatus()
+            notify("Farm", "Auto farm on: " .. farmModeName(CFG.farmMode) .. ".", 4)
+        else
+            FARM.lastMsg = "off"
+            refreshFarmStatus()
+        end
+    end,
+})
+
+FarmTab:CreateDropdown({
+    Name = "Farm mode",
+    Options = { "Infinite Floors", "Boss Raid", "Story" },
+    CurrentOption = { farmModeName(CFG.farmMode) },
+    Flag = "farmMode",
+    Callback = function(option)
+        local picked = option
+        if type(picked) == "table" then
+            picked = picked[1]
+        end
+        if type(picked) == "string" then
+            CFG.farmMode = farmModeKey(picked)
+            FARM.lastMsg = "mode: " .. farmModeName(CFG.farmMode)
+            refreshFarmStatus()
+        end
+    end,
+})
+
+farmParagraph = FarmTab:CreateParagraph({
+    Title = "Farm status",
+    Content = "off",
+})
+
+FarmTab:CreateSection("Boss Raid")
+
+FarmTab:CreateDropdown({
+    Name = "Raid boss",
+    Options = raidBossOptions(),
+    CurrentOption = { raidBossName(CFG.raidBoss) },
+    Flag = "raidBoss",
+    Callback = function(option)
+        local picked = option
+        if type(picked) == "table" then
+            picked = picked[1]
+        end
+        if type(picked) == "string" then
+            CFG.raidBoss = raidBossKey(picked)
+            FARM.lastMsg = "raid boss: " .. raidBossName(CFG.raidBoss)
+            refreshFarmStatus()
+        end
+    end,
+})
+
+FarmTab:CreateDropdown({
+    Name = "Raid difficulty",
+    Options = raidDiffOptions(),
+    CurrentOption = { raidDiffOptions()[CFG.raidDiff] or "NORMAL" },
+    Flag = "raidDiff",
+    Callback = function(option)
+        local picked = option
+        if type(picked) == "table" then
+            picked = picked[1]
+        end
+        if type(picked) == "string" then
+            local options = raidDiffOptions()
+            for i, name in ipairs(options) do
+                if name == picked then
+                    CFG.raidDiff = i
+                    break
+                end
+            end
+            FARM.lastMsg = "raid difficulty: " .. (raidDiffOptions()[CFG.raidDiff] or "?")
+            refreshFarmStatus()
+        end
+    end,
+})
+
+FarmTab:CreateSection("Story")
+
+FarmTab:CreateSlider({
+    Name = "Story stage",
+    Range = { 1, storyMaxStage() },
+    Increment = 1,
+    Suffix = "",
+    CurrentValue = CFG.storyStage,
+    Flag = "storyStage",
+    Callback = function(value)
+        CFG.storyStage = math.floor(value)
+        refreshStoryStageText()
+        refreshFarmStatus()
+    end,
+})
+
+storyStageParagraph = FarmTab:CreateParagraph({
+    Title = "Stage",
+    Content = storyStageText(CFG.storyStage),
+})
+
+FarmTab:CreateDropdown({
+    Name = "Story difficulty",
+    Options = storyDiffOptions(),
+    CurrentOption = { storyDiffOptions()[CFG.storyDiff] or "NORMAL" },
+    Flag = "storyDiff",
+    Callback = function(option)
+        local picked = option
+        if type(picked) == "table" then
+            picked = picked[1]
+        end
+        if type(picked) == "string" then
+            local options = storyDiffOptions()
+            for i, name in ipairs(options) do
+                if name == picked then
+                    CFG.storyDiff = i
+                    break
+                end
+            end
+            refreshStoryStageText()
+            refreshFarmStatus()
+        end
+    end,
+})
+
+FarmTab:CreateParagraph({
+    Title = "How it works",
+    Content = "Pick one mode and the loop stays in it. Infinite Floors is the default "
+        .. "endless waves - no entry call, the loop just keeps the fight going and "
+        .. "leaves any story run or raid first. Boss Raid creates a solo lobby with "
+        .. "Raid:InvokeServer(\"create\", difficulty, boss) then \"start\", and repeats "
+        .. "after each raidend - the boss list follows the game's own rotation. Story "
+        .. "starts the selected stage with Story:InvokeServer(\"start\", stage, "
+        .. "difficulty) and repeats the same stage after each storyend. A run that is "
+        .. "already going (yours or the loop's) is fought, never re-entered. When the "
+        .. "hourly Boss Rush is due, the farm holds the slot open for it, and the rush "
+        .. "leaves any active story run or raid before it starts.",
 })
 
 ----------------------------------------------------------------------
@@ -1492,6 +2015,7 @@ local function teardown()
     CFG.autoUlt = false
     CFG.autoTarget = false
     CFG.bossRush = false
+    CFG.autoFarm = false
     CFG.paceOverride = false
     CFG.syncShield = false
     CFG.skipSummonAnim = false
@@ -1564,6 +2088,7 @@ shared.APL = {
     config = CFG,
     bus = BUS,
     rush = RUSH,
+    farm = FARM,
     views = views,
     applyPace = applyPace,
     applyShield = applyShield,
@@ -1617,6 +2142,7 @@ local function boot()
     applyPace()
     attachData()
     startRushLoop()
+    startFarmLoop()
 
     local espClock, statusClock = 0, 0
 
