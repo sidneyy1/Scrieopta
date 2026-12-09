@@ -1185,7 +1185,6 @@ end
 -- ---------------------------------------------------------------- pace + shield
 
 local origCheck, origSkip
-local lastPace = -1
 
 local function applyShield()
 	if not Sync then
@@ -1212,19 +1211,45 @@ local function applyPace()
 	if not Clock then
 		return
 	end
-	if CFG.paceOverride then
-		if lastPace ~= CFG.paceValue then
-			lastPace = CFG.paceValue
-			pcall(function()
-				Clock.set(CFG.paceValue)
-			end)
-		end
-	elseif lastPace ~= -1 then
-		lastPace = -1
+	if not CFG.paceOverride then
+		return
+	end
+	-- The server re-asserts its own speed (the game's LocalScript "speed"
+	-- handler calls Clock.set on every speed payload), so a one-time set
+	-- does not stick: re-apply whenever the live value drifted from the
+	-- target.
+	if tonumber(Clock.speed) ~= CFG.paceValue then
 		pcall(function()
-			Clock.set(Defs and Defs.DefaultSpeed or 1)
+			Clock.set(CFG.paceValue)
 		end)
 	end
+end
+
+local function resetPace()
+	if not Clock then
+		return
+	end
+	pcall(function()
+		Clock.set(Defs and Defs.DefaultSpeed or 1)
+	end)
+end
+
+-- Keeps the override applied: the game resets Clock whenever the server
+-- sends a speed update, so this re-asserts the target twice a second.
+local paceThread = nil
+
+local function startPaceLoop()
+	if paceThread then
+		return
+	end
+	paceThread = task.spawn(function()
+		while true do
+			if CFG.paceOverride then
+				applyPace()
+			end
+			task.wait(0.5)
+		end
+	end)
 end
 
 -- ---------------------------------------------------------------- summon anim
@@ -1416,13 +1441,32 @@ local function applySummonSkip()
 	end
 end
 
+-- The real ceiling for the server speed: 3 with the 3x SPEED pass
+-- (149 Robux, "2x IS FREE"), 2 without it. Only trust the check when the
+-- player data actually carries the pass table; otherwise leave the request
+-- alone and let the server clamp it.
+local function serverSpeedCeiling()
+	if Defs and Defs.MaxSpeed and PLAYER_DATA and type(PLAYER_DATA.passOwn) == "table" then
+		local ok, ceiling = pcall(function()
+			return Defs.MaxSpeed(PLAYER_DATA)
+		end)
+		if ok and tonumber(ceiling) then
+			return math.floor(tonumber(ceiling))
+		end
+	end
+	return Defs and tonumber(Defs.Speeds) or 3
+end
+
 local function requestServerSpeed()
 	local remote = Remote("Setting")
 	if not remote then
 		return
 	end
-	local ceiling = Defs and tonumber(Defs.Speeds) or 3
+	local ceiling = serverSpeedCeiling()
 	local value = math.clamp(math.floor(CFG.serverSpeed), 1, math.max(1, ceiling))
+	if value < math.floor(CFG.serverSpeed) then
+		notify("Speed", "3x needs the 3x SPEED pass - the server caps you at " .. value .. "x (2x is free).", 5)
+	end
 	pcall(function()
 		remote:FireServer("speed", value)
 	end)
@@ -1809,13 +1853,17 @@ VisualsTab:CreateParagraph({
 
 SpeedTab:CreateSection("Local pacing")
 
-SpeedTab:CreateToggle({
+local paceToggle = SpeedTab:CreateToggle({
     Name = "Pace Override",
     CurrentValue = CFG.paceOverride,
     Flag = "paceOverride",
     Callback = function(enabled)
         CFG.paceOverride = enabled
-        applyPace()
+        if enabled then
+            applyPace()
+        else
+            resetPace()
+        end
     end,
 })
 
@@ -1827,7 +1875,14 @@ SpeedTab:CreateSlider({
     Flag = "paceValue",
     Callback = function(value)
         CFG.paceValue = math.floor(value)
-        lastPace = -1
+        -- Moving the slider turns the override on by itself: on its own the
+        -- slider did nothing unless the toggle was already on.
+        if not CFG.paceOverride then
+            CFG.paceOverride = true
+            if paceToggle then
+                pcall(function() paceToggle:Set(true) end)
+            end
+        end
         applyPace()
     end,
 })
@@ -1836,7 +1891,9 @@ SpeedTab:CreateParagraph({
     Title = "What local pacing is",
     Content = "Client.Clock.set(n) rescales Clock.k, which the game uses for its own animation and "
         .. "ui pacing. It changes what this client draws, not how fast the server resolves a wave - "
-        .. "the ceil is Defs.Speeds (3), and anything above that is clamped by Clock itself.",
+        .. "the ceil is Defs.Speeds (3). Moving this slider turns Pace Override on, and the hub "
+        .. "re-applies it twice a second, because the server resets Clock whenever it sends a "
+        .. "speed update. The real battle speed is the Requested Speed below.",
 })
 
 SpeedTab:CreateSection("Server pacing")
@@ -1873,7 +1930,8 @@ SpeedTab:CreateParagraph({
     Title = "Server speed is a request",
     Content = "Setting:FireServer(\"speed\", n) is the legitimate speed control the game's own "
         .. "settings menu uses. The server clamps n to its own ceiling and can refuse it outright, "
-        .. "so treat this as asking rather than setting.",
+        .. "so treat this as asking rather than setting. 3x is the 3x SPEED pass (149 Robux) - "
+        .. "2x is free - so without the pass the server caps you at 2x and this slider tells you so.",
 })
 
 SpeedTab:CreateSection("Sync")
@@ -2161,6 +2219,7 @@ local function boot()
     attachData()
     startRushLoop()
     startFarmLoop()
+    startPaceLoop()
 
     local espClock, statusClock = 0, 0
 
