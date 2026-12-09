@@ -9,7 +9,10 @@
 	  ReplicatedStorage.Remotes.Special     Special:FireServer(unitId) -> that unit's ultimate
 	  ReplicatedStorage.Remotes.Target      Target:FireServer(unitId | nil) -> focus
 	  ReplicatedStorage.Remotes.Setting     Setting:FireServer("speed"|"auto"|"hold"|"opt", ...)
+	  ReplicatedStorage.Remotes.Rush        Rush:InvokeServer("start", "bijuu") / ("continue") / ("quit") / ("leave")
+	  ReplicatedStorage.Remotes.Data        Data.OnClientEvent(payload) -> player data (rushClearAt, rush, opts)
 	  ReplicatedStorage.Shared.Defs         Chars, CharKeys, Rarities, Speeds, Awaken, ...
+	  ReplicatedStorage.Shared.BossRush     one rush ("bijuu", 10 tailed beasts), Cooldown 3600
 	  ReplicatedStorage.Client.Field        Field.views (unitId -> view), Field.focus
 	  ReplicatedStorage.Client.Clock        Clock.set(n) -> Clock.k, clamped to Defs.Speeds
 	  ReplicatedStorage.Client.Sync         Sync.Check / Sync.Skip, Sync.STALL = 1.5
@@ -26,6 +29,8 @@
 	Tab 3  Speed   : local Clock pacing, the Setting speed request, desync shield
 	Tab 4  Debug   : battle bus log, focused-unit inspect, Field dump
 	Tab 5  Session : identifiers, module load state, unload
+	Tab 6  Boss Rush: hourly auto run - start "bijuu" 1-10, auto-continue each win,
+	         bank the pile on clear (beast egg), wait out the 3600s rest, repeat.
 
 	Usage:
 	  loadstring(game:HttpGet("https://raw.githubusercontent.com/Rigu3l/Scrieopta/main/Anime%20Pixel%20Legends/main.lua"))()
@@ -76,6 +81,7 @@ local Defs = req(Shared, "Defs")
 local Field = req(ClientFolder, "Field")
 local Clock = req(ClientFolder, "Clock")
 local Sync = req(ClientFolder, "Sync")
+local BossRush = req(Shared, "BossRush")
 -- BannerUI and FX are already required by Client.UI at boot, so these are the live tables.
 local BannerUI = req(ClientFolder, "BannerUI")
 local FX = req(ClientFolder, "FX")
@@ -107,10 +113,13 @@ local CFG = {
 	serverSpeed = 0,
 	syncShield = true,
 	busLog = false,
+	bossRush = false,
 	menu = true,
 }
 
 local ULT_READY = 100 -- Special button gate in Client.UI before it fires
+
+local rushParagraph = nil -- Boss Rush status paragraph, assigned in the UI section
 
 -- ---------------------------------------------------------------- remotes
 
@@ -142,6 +151,13 @@ task.spawn(function()
 end)
 
 -- ---------------------------------------------------------------- bus tap
+
+-- Forward declarations: the boss-rush controller lives below attachBus, but
+-- onBattle (above it) answers rushwin / rushend, so these are declared here
+-- and assigned in the controller block - never re-declared with `local`.
+local RUSH
+local callRush
+local refreshRushStatus
 
 local BUS = {
 	mode = "idle",
@@ -195,12 +211,56 @@ local function onBattle(key, payload)
 		if tonumber(payload.w) then BUS.wave = math.floor(tonumber(payload.w)) end
 		if tonumber(payload.gems) then BUS.gems = math.floor(tonumber(payload.gems)) end
 		if payload.auto ~= nil then BUS.auto = payload.auto and true or false end
+		if type(payload.rush) == "table" then
+			local idx = tonumber(payload.rush.idx)
+			if idx then RUSH.boss = math.floor(idx) end
+			local gems = tonumber(payload.rush.gems)
+			if gems then RUSH.gems = math.floor(gems) end
+		end
 	elseif key == "wave" and type(payload) == "table" then
 		local at = tonumber(payload.at) or tonumber(payload.wave)
 		if at then BUS.wave = math.floor(at) end
 	elseif key == "cleared" or key == "defeat" then
 		if type(payload) == "table" and tonumber(payload.run) then
 			BUS.wave = 1
+		end
+	elseif key == "rushwin" and type(payload) == "table" then
+		-- A beast just fell; the server is holding the CONTINUE / QUIT choice
+		-- (15 s, then it banks by default). Answer at once, no waiting.
+		local idx = tonumber(payload.idx)
+		if idx then RUSH.boss = math.floor(idx) end
+		local gems = tonumber(payload.gems)
+		if gems then RUSH.gems = math.floor(gems) end
+		if CFG.bossRush then
+			RUSH.lastMsg = "beast " .. tostring(RUSH.boss) .. "/10 down, continuing"
+			callRush("continue")
+			refreshRushStatus()
+		end
+	elseif key == "rushend" and type(payload) == "table" then
+		-- Run over: result "clear" | "quit" | "lose". A full clear carries the
+		-- beast egg (payload.beastEgg). Dismiss the result screen right away.
+		RUSH.phase = "cooldown"
+		local result = tostring(payload.result or "?")
+		if result == "clear" then
+			RUSH.clears = RUSH.clears + 1
+			local eggs = tonumber(payload.beastEgg)
+			RUSH.eggs = RUSH.eggs + (eggs and eggs > 0 and math.floor(eggs) or 1)
+			RUSH.lastMsg = "RUSH CLEARED 10/10 - beast egg banked"
+			RUSH.nextTryAt = os.clock() + 5
+		elseif result == "lose" then
+			RUSH.losses = RUSH.losses + 1
+			RUSH.lastMsg = "run lost at beast " .. tostring(RUSH.boss) .. "/10 - retrying in 60s"
+			RUSH.nextTryAt = os.clock() + 60
+		else
+			RUSH.lastMsg = "run ended (" .. result .. ") - banked"
+			RUSH.nextTryAt = os.clock() + 5
+		end
+		if CFG.bossRush then
+			task.spawn(function()
+				task.wait(1.5)
+				callRush("leave")
+			end)
+			refreshRushStatus()
 		end
 	end
 
@@ -222,6 +282,208 @@ local function attachBus()
 		local ok, err = pcall(onBattle, key, payload)
 		if not ok then
 			warn("[OPS] bus handler: " .. tostring(err))
+		end
+	end)
+end
+
+-- ---------------------------------------------------------------- boss rush (hourly beast egg)
+--
+-- Protocol, read out of the UPD3 dump (Shared/BossRush + Client/BossRushUI):
+--   * One rush, id "bijuu": 10 tailed beasts, levels 72..92. Entry is
+--     Rush:InvokeServer("start", "bijuu") -> {ok = true} or {ok = false, msg}.
+--   * After each win the server sends bus key "rushwin" {idx, of, gems,
+--     nextKey, nextLevel, rec, lose, timeout}: "continue" fights the next
+--     beast, "quit" banks the pile. No answer in 15 s banks by default.
+--   * At the end the server sends bus key "rushend" {rush, result, reached,
+--     of, gems, gear, beastEgg, firstClear, newBest, crest, ore, scrolls}:
+--     result "clear" (10/10) grants the beast egg; "leave" dismisses the
+--     result screen (it auto-closes after 30 s otherwise).
+--   * Cooldown is server-side: BossRush.Cooldown = 3600 s from
+--     player data rushClearAt. RestLeft(clearAt, ServerNow()) is 0 when the
+--     beasts are ready again. The egg waits in PETS after a clear.
+--   * The fight itself is the hub's existing auto ult / auto target, which
+--     the loop keeps switched on while a rush is active.
+
+local RUSH_ID = "bijuu"
+local RUSH_BOSSES = 10
+
+local PLAYER_DATA = nil
+local dataConn = nil
+
+RUSH = {
+	phase = "idle", -- idle | running | cooldown
+	boss = 0, -- beast currently being fought (1..10), from state/rushwin
+	of = RUSH_BOSSES,
+	gems = 0, -- current pile, from state/rushwin
+	runs = 0,
+	clears = 0,
+	losses = 0,
+	eggs = 0, -- beast eggs banked this session
+	lastMsg = "off",
+	nextTryAt = 0,
+}
+
+local function attachData()
+	if dataConn then
+		return
+	end
+	local remote = Remote("Data")
+	if not remote then
+		return
+	end
+	dataConn = remote.OnClientEvent:Connect(function(payload)
+		if type(payload) ~= "table" then
+			return
+		end
+		PLAYER_DATA = payload
+		if Defs and Defs.SetServerTime and tonumber(payload.now) then
+			pcall(Defs.SetServerTime, tonumber(payload.now))
+		end
+	end)
+end
+
+local function rushClock(seconds)
+	local left = math.max(0, math.ceil(seconds or 0))
+	local h = left // 3600
+	local m = left % 3600 // 60
+	local s = left % 60
+	if h > 0 then
+		return string.format("%d:%02d:%02d", h, m, s)
+	end
+	return string.format("%d:%02d", m, s)
+end
+
+-- Seconds until the beasts are ready again; nil while the player data (or
+-- the BossRush module / server clock) has not arrived yet.
+local function rushRestLeft()
+	if not BossRush or not BossRush.RestLeft then
+		return nil
+	end
+	if not PLAYER_DATA or tonumber(PLAYER_DATA.rushClearAt) == nil then
+		return nil
+	end
+	if not Defs or not Defs.ServerNow then
+		return nil
+	end
+	local now = Defs.ServerNow()
+	if not tonumber(now) then
+		return nil
+	end
+	return BossRush.RestLeft(tonumber(PLAYER_DATA.rushClearAt), tonumber(now))
+end
+
+-- One Rush remote call, mirroring the game's own `call` wrapper: the server
+-- answers {ok = true} or {ok = false, msg = "..."}; a refused call is a
+-- message, not an error.
+callRush = function(action, arg)
+	local remote = Remote("Rush")
+	if not remote then
+		RUSH.lastMsg = "Rush remote missing"
+		return nil
+	end
+	local ok, result = pcall(function()
+		return remote:InvokeServer(action, arg)
+	end)
+	if not ok then
+		RUSH.lastMsg = "Rush:" .. action .. " failed: " .. tostring(result)
+		return nil
+	end
+	if type(result) == "table" and not result.ok and result.msg then
+		RUSH.lastMsg = tostring(result.msg)
+		return result
+	end
+	return result
+end
+
+refreshRushStatus = function()
+	if not rushParagraph then
+		return
+	end
+	local rest = rushRestLeft()
+	local best = 0
+	if PLAYER_DATA and type(PLAYER_DATA.rush) == "table" then
+		best = tonumber(PLAYER_DATA.rush[RUSH_ID]) or 0
+	end
+	local lines = {
+		"state: " .. RUSH.phase
+			.. (RUSH.phase == "running" and ("  -  beast " .. tostring(RUSH.boss) .. "/" .. tostring(RUSH.of)) or "")
+			.. (RUSH.phase == "cooldown" and rest ~= nil and ("  -  beasts rest for " .. rushClock(rest)) or ""),
+		"pile: " .. tostring(RUSH.gems) .. " gems    best run: " .. tostring(best) .. "/10",
+		"this session: " .. tostring(RUSH.runs) .. " runs, " .. tostring(RUSH.clears) .. " clears, "
+			.. tostring(RUSH.losses) .. " losses, " .. tostring(RUSH.eggs) .. " beast egg(s)",
+		"last: " .. tostring(RUSH.lastMsg),
+		(rest == nil and "waiting for player data (join / play a battle first)..." or ""),
+	}
+	rushParagraph:Set({
+		Title = "Boss Rush status",
+		Content = table.concat(lines, "\n"),
+	})
+end
+
+local function rushTryStart()
+	if BUS.mode == "boss rush" then
+		RUSH.phase = "running"
+		return true
+	end
+	local rest = rushRestLeft()
+	if rest == nil then
+		RUSH.lastMsg = "no player data yet - waiting"
+		refreshRushStatus()
+		return false
+	end
+	if rest > 0 then
+		RUSH.phase = "cooldown"
+		RUSH.lastMsg = "beasts resting, back in " .. rushClock(rest)
+		refreshRushStatus()
+		return false
+	end
+	RUSH.nextTryAt = os.clock() + 30
+	local result = callRush("start", RUSH_ID)
+	if result and result.ok then
+		RUSH.runs = RUSH.runs + 1
+		RUSH.phase = "running"
+		RUSH.boss = 1
+		RUSH.gems = 0
+		CFG.autoUlt = true
+		CFG.autoTarget = true
+		RUSH.lastMsg = "rush started - beast 1/10"
+	elseif result then
+		RUSH.phase = "cooldown"
+		RUSH.lastMsg = "start refused: " .. tostring(RUSH.lastMsg)
+		RUSH.nextTryAt = os.clock() + 60
+	end
+	refreshRushStatus()
+	return RUSH.phase == "running"
+end
+
+local rushThread = nil
+
+local function startRushLoop()
+	if rushThread then
+		return
+	end
+	rushThread = task.spawn(function()
+		while true do
+			if CFG.bossRush then
+				if BUS.mode == "boss rush" then
+					if RUSH.phase ~= "running" then
+						RUSH.phase = "running"
+						CFG.autoUlt = true
+						CFG.autoTarget = true
+						RUSH.lastMsg = "in a rush - beast " .. tostring(RUSH.boss) .. "/10"
+					end
+				elseif RUSH.phase == "running" then
+					-- Run ended without a rushend (rejoin, leave): fall back to cooldown.
+					RUSH.phase = "cooldown"
+				else
+					RUSH.phase = rushRestLeft() == 0 and "idle" or "cooldown"
+					if os.clock() >= RUSH.nextTryAt then
+						rushTryStart()
+					end
+				end
+				refreshRushStatus()
+			end
+			task.wait(1)
 		end
 	end)
 end
@@ -800,6 +1062,7 @@ local VisualsTab = Window:CreateTab("Visuals", 4483362458)
 local SpeedTab = Window:CreateTab("Speed", 4483362458)
 local DebugTab = Window:CreateTab("Debug", 4483362458)
 local SessionTab = Window:CreateTab("Session", 4483362458)
+local BossRushTab = Window:CreateTab("Boss Rush", 4483362458)
 
 local function notify(title, content, duration)
     Rayfield:Notify({
@@ -882,6 +1145,68 @@ CombatTab:CreateParagraph({
         .. "first: first alive foe in Field.views order. Target:FireServer(unitId) is only sent "
         .. "when Field.focus disagrees with the pick, so it never fights your own taps and the "
         .. "server's echoed `target` key keeps the two in step.",
+})
+
+----------------------------------------------------------------------
+-- Boss Rush tab
+----------------------------------------------------------------------
+
+BossRushTab:CreateSection("Auto Rush")
+
+BossRushTab:CreateToggle({
+    Name = "Auto Boss Rush (hourly)",
+    CurrentValue = CFG.bossRush,
+    Flag = "bossRush",
+    Callback = function(enabled)
+        CFG.bossRush = enabled
+        if enabled then
+            startRushLoop()
+            RUSH.lastMsg = "auto rush on - checking the beasts"
+            refreshRushStatus()
+            notify("Boss Rush", "Auto rush on: runs 1-10, banks the egg, repeats hourly.", 4)
+        else
+            RUSH.phase = "idle"
+            RUSH.lastMsg = "off"
+            refreshRushStatus()
+        end
+    end,
+})
+
+rushParagraph = BossRushTab:CreateParagraph({
+    Title = "Boss Rush status",
+    Content = "off",
+})
+
+BossRushTab:CreateButton({
+    Name = "Start Rush Now",
+    Callback = function()
+        startRushLoop()
+        rushTryStart()
+        if RUSH.phase ~= "running" then
+            notify("Boss Rush", RUSH.lastMsg, 5)
+        end
+    end,
+})
+
+BossRushTab:CreateButton({
+    Name = "Answer Continue",
+    Callback = function()
+        local result = callRush("continue")
+        notify("Boss Rush", result and "continue sent" or RUSH.lastMsg, 4)
+    end,
+})
+
+BossRushTab:CreateParagraph({
+    Title = "How it works",
+    Content = "One rush, \"bijuu\": 10 tailed beasts back to back (levels 72-92). "
+        .. "The loop starts it with Rush:InvokeServer(\"start\", \"bijuu\"), answers "
+        .. "\"continue\" the moment the server sends the rushwin choice after each "
+        .. "beast (no 15 s wait), and sends \"leave\" when rushend arrives. A 10/10 "
+        .. "clear banks the beast egg (it waits in PETS - hatch it there). The "
+        .. "beasts then rest 3600 s; the loop reads rushClearAt from your player "
+        .. "data and starts the next run the moment the rest is over. While a run "
+        .. "is active it keeps Auto Ult and Auto Target on so the fight is handled "
+        .. "by the Combat tab. If a run is lost it waits 60 s before trying again.",
 })
 
 ----------------------------------------------------------------------
@@ -1166,6 +1491,7 @@ local heartbeat = nil
 local function teardown()
     CFG.autoUlt = false
     CFG.autoTarget = false
+    CFG.bossRush = false
     CFG.paceOverride = false
     CFG.syncShield = false
     CFG.skipSummonAnim = false
@@ -1186,6 +1512,13 @@ local function teardown()
             busConn:Disconnect()
         end)
         busConn = nil
+    end
+
+    if dataConn then
+        pcall(function()
+            dataConn:Disconnect()
+        end)
+        dataConn = nil
     end
 
     -- Tags are parented to the unit models, so the ESP root alone does not take them.
@@ -1230,6 +1563,7 @@ shared.APL = {
     destroy = teardown,
     config = CFG,
     bus = BUS,
+    rush = RUSH,
     views = views,
     applyPace = applyPace,
     applyShield = applyShield,
@@ -1281,6 +1615,8 @@ local function boot()
 
     applyShield()
     applyPace()
+    attachData()
+    startRushLoop()
 
     local espClock, statusClock = 0, 0
 
