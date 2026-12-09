@@ -249,16 +249,18 @@ local function onBattle(key, payload)
 		end
 	elseif key == "raidend" and type(payload) == "table" then
 		FARM.inRun = false
+		FARM.ended = true
 		if tostring(payload.result) == "win" then
 			FARM.wins = FARM.wins + 1
 		else
 			FARM.losses = FARM.losses + 1
 		end
 		FARM.lastMsg = "raid ended: " .. tostring(payload.result or "?")
-		FARM.nextTryAt = os.clock() + 2
+		FARM.nextTryAt = os.clock() + 1
 		refreshFarmStatus()
 	elseif key == "storyend" and type(payload) == "table" then
 		FARM.inRun = false
+		FARM.ended = true
 		if payload.win then
 			FARM.wins = FARM.wins + 1
 		else
@@ -266,7 +268,7 @@ local function onBattle(key, payload)
 		end
 		FARM.lastMsg = "story stage " .. tostring(tonumber(payload.stage) or "?")
 			.. (payload.win and " cleared" or " failed")
-		FARM.nextTryAt = os.clock() + 2
+		FARM.nextTryAt = os.clock() + 1
 		refreshFarmStatus()
 	elseif key == "rushwin" and type(payload) == "table" then
 		-- A beast just fell; the server is holding the CONTINUE / QUIT choice
@@ -562,6 +564,8 @@ end
 FARM = {
 	mode = "infinite",
 	inRun = false,
+	ended = false, -- an end key (raidend / storyend) fired; the result
+		-- screen is still up and the mode flag has not cleared yet
 	runs = 0,
 	wins = 0,
 	losses = 0,
@@ -779,6 +783,7 @@ local function farmTryEnter()
 			if started and started.ok then
 				FARM.runs = FARM.runs + 1
 				FARM.inRun = true
+				FARM.ended = false
 				FARM.lastMsg = "raid started: " .. raidBossName(boss)
 				CFG.autoUlt = true
 				CFG.autoTarget = true
@@ -807,6 +812,7 @@ local function farmTryEnter()
 		if started and started.ok then
 			FARM.runs = FARM.runs + 1
 			FARM.inRun = true
+			FARM.ended = false
 			FARM.lastMsg = "story started: " .. storyStageText(stage)
 			CFG.autoUlt = true
 			CFG.autoTarget = true
@@ -842,10 +848,20 @@ local function startFarmLoop()
 					-- Boss rush owns the slot; farm waits it out.
 					FARM.lastMsg = "boss rush running - farm paused"
 				elseif BUS.mode == "raid" or BUS.mode == "story" then
-					-- Already in a run (manual or ours): fight it, do not re-enter.
-					FARM.inRun = true
-					CFG.autoUlt = true
-					CFG.autoTarget = true
+					if FARM.ended then
+						-- The run is over but the result screen is still up
+						-- (the game hides it on its own only after
+						-- Raid.ResultTimeout = 40 s). Leave at once, the same
+						-- call the game's own LEAVE button makes, so the mode
+						-- clears and the next run can start right away.
+						FARM.ended = false
+						leaveActiveMode()
+					else
+						-- Already in a run (manual or ours): fight it, do not re-enter.
+						FARM.inRun = true
+						CFG.autoUlt = true
+						CFG.autoTarget = true
+					end
 				elseif CFG.bossRush and rushRestLeft() == 0 then
 					-- A rush is due: hold the slot open for it instead of
 					-- starting a fresh farm run it would have to leave.
