@@ -840,6 +840,7 @@ local function startFarmLoop()
 			if CFG.autoFarm then
 				if BUS.mode == "boss rush" or RUSH.phase == "running" then
 					-- Boss rush owns the slot; farm waits it out.
+					FARM.lastMsg = "boss rush running - farm paused"
 				elseif BUS.mode == "raid" or BUS.mode == "story" then
 					-- Already in a run (manual or ours): fight it, do not re-enter.
 					FARM.inRun = true
@@ -848,6 +849,7 @@ local function startFarmLoop()
 				elseif CFG.bossRush and rushRestLeft() == 0 then
 					-- A rush is due: hold the slot open for it instead of
 					-- starting a fresh farm run it would have to leave.
+					FARM.lastMsg = "holding slot - boss rush is due"
 				else
 					farmTryEnter()
 				end
