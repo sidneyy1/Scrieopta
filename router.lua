@@ -3,9 +3,9 @@
 -- To add a new game, add one line to the GAMES table below.
 --
 -- Usage (same in every game):
---   loadstring(game:HttpGet("https://raw.githubusercontent.com/Rigu3l/Scrieopta/main/router.lua"))()
+--   loadstring(game:HttpGet("https://raw.githubusercontent.com/sidneyy1/Scrieopta/main/router.lua"))()
 
-local BASE = "https://raw.githubusercontent.com/Rigu3l/Scrieopta/main/"
+local BASE = "https://raw.githubusercontent.com/sidneyy1/Scrieopta/main/"
 
 -- One entry per game. PlaceId is the main key (it never changes for a game);
 -- UniverseId + name are fallbacks in case a game is re-uploaded under a new PlaceId.
@@ -38,7 +38,7 @@ local GAMES = {
 	[127888232241302] = { -- Anime Pixel Legends (FairsGames) - UniverseId 10774764208
 		name = "Anime Pixel Legends",
 		universeId = 10774764208,
-		file = "Anime Pixel Legends/main.lua?v=speed1",
+		file = "Anime Pixel Legends/main.lua",
 	},
 	-- Example for the next game:
 	-- [1234567890] = {
@@ -49,7 +49,13 @@ local GAMES = {
 }
 
 local function loadGame(entry)
-	local url = BASE .. entry.file:gsub(" ", "%%20")
+	-- Fresh copy every run: the executor caches HttpGet by URL, so a plain
+	-- URL keeps serving the old script. A timestamp makes the URL unique,
+	-- so the cache never hits. GitHub ignores the query, it only changes
+	-- the cache key.
+	local stamp = "0"
+	pcall(function() stamp = tostring(os.time()) end)
+	local url = BASE .. entry.file:gsub(" ", "%%20") .. "?t=" .. stamp
 	local ok, src = pcall(function() return game:HttpGet(url) end)
 	if not ok or not src or src == "" then
 		warn("[Router] Failed to download " .. entry.name .. " script: " .. tostring(src))
