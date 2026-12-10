@@ -32,8 +32,9 @@
 	Tab 6  Boss Rush: hourly auto run - start "bijuu" 1-10, auto-continue each win,
 	         bank the pile on clear (beast egg), wait out the 3600s rest, repeat.
 	Tab 7  Farm     : pick one mode to farm - Infinite Floors, Boss Raid (boss +
-	         difficulty), or Story (stage + difficulty). The rush leaves any
-	         active story run / raid before it starts.
+	         difficulty), or Story boss stages only (the 5th stage of a
+	         chapter: 1-5, 2-5, ...). The rush leaves any active story run /
+	         raid before it starts.
 	Tab 8  Food     : auto eat the selected dish whenever the server allows it
 	         (4h or less left - each eat adds 1h, cap 5h). Never replaces a
 	         different active meal.
@@ -127,7 +128,7 @@ local CFG = {
 	farmMode = "infinite", -- "infinite" | "raid" | "story"
 	raidBoss = "raid_gun",
 	raidDiff = 1,
-	storyStage = 1,
+	storyStage = 5, -- a boss stage: the 5th stage of a chapter (1-5, 2-5, ...)
 	storyDiff = 1,
 	autoEat = false,
 	eatFood = "dragonbun",
@@ -562,9 +563,11 @@ end
 --     "raidend" {result = "win" | ..., boss, diff, time}.
 --   * Story: Story:InvokeServer("start", stageN, diffIndex) with diff
 --     NORMAL (1) / HARD (2); stages are Story.Stages (code "chapter-index",
---     name, level). "leave" quits. The run ends on bus key "storyend"
+--     name, level). Only the 5th stage of a chapter is farmed (the boss
+--     stage: 1-5, 2-5, ...); storyBossStage snaps any value to one.
+--     "leave" quits. The run ends on bus key "storyend"
 --     {stage, diff, win, ko, wave, gems, frags}. The loop repeats the same
---     stage after each clear.
+--     boss stage after each clear.
 --   * Leaving a mode is what frees the slot: a rush (or another mode) can
 --     only start once the active story run / raid is left.
 
@@ -614,10 +617,11 @@ end
 -- mode flag to clear. Infinite has nothing to leave. Returns true when no
 -- story / raid run is active anymore.
 leaveActiveMode = function()
+	local left = nil
 	if BUS.mode == "story" then
-		callStory("leave")
+		left = callStory("leave")
 	elseif BUS.mode == "raid" then
-		callRaid("leave")
+		left = callRaid("leave")
 	else
 		return true
 	end
@@ -626,6 +630,16 @@ leaveActiveMode = function()
 			return true
 		end
 		task.wait(0.25)
+	end
+	if left and left.ok then
+		-- The leave went through but the server did not re-broadcast a
+		-- state update, so the local mode flag is stale: the loop would
+		-- keep thinking a finished run is still going and never re-enter
+		-- (this is what stalled story farming after the first clear).
+		-- Force it clear; the next real state update corrects the flag
+		-- if a run is actually active.
+		BUS.mode = "idle"
+		return true
 	end
 	return BUS.mode ~= "story" and BUS.mode ~= "raid"
 end
@@ -714,6 +728,18 @@ local function storyMaxStage()
 		return math.floor(tonumber(Story.Count))
 	end
 	return 65
+end
+
+-- Story farming is boss stages only: the 5th stage of each chapter
+-- (1-5, 2-5, ... 13-5). Snap any stage number down to the nearest boss
+-- stage, never below 5, never above the last boss stage.
+local function storyBossStage(n)
+	local maxBoss = math.floor(storyMaxStage() / 5) * 5
+	if maxBoss < 5 then
+		maxBoss = 5
+	end
+	local snapped = math.floor((tonumber(n) or 5) / 5) * 5
+	return math.clamp(snapped, 5, maxBoss)
 end
 
 local function storyStageText(n)
@@ -814,7 +840,7 @@ local function farmTryEnter()
 			leaveActiveMode()
 		end
 		FARM.nextTryAt = os.clock() + 10
-		local stage = math.clamp(math.floor(CFG.storyStage), 1, storyMaxStage())
+		local stage = storyBossStage(CFG.storyStage)
 		local started = callStory("start", stage, CFG.storyDiff)
 		if started and started.ok then
 			FARM.runs = FARM.runs + 1
@@ -949,31 +975,50 @@ local function activeMeal()
 	return nil, 0
 end
 
-local function foodDisplay(mealId)
-	local meal = Ramen and Ramen.MealById and Ramen.MealById[mealId] or nil
-	local name = meal and meal.name or mealId
-	local text = meal and meal.text or ""
-	return tostring(name) .. " (x" .. tostring(foodOwned(mealId)) .. ")"
-		.. (text ~= "" and ("  -  " .. tostring(text)) or "")
-end
-
-local foodDisplayToId = {}
-
-local function foodOptions()
-	local options = {}
-	foodDisplayToId = {}
-	if Ramen and type(Ramen.Meals) == "table" then
-		for _, meal in ipairs(Ramen.Meals) do
-			local display = foodDisplay(meal.id)
-			table.insert(options, display)
-			foodDisplayToId[display] = meal.id
+local function foodBuffText(mealId)
+	if Ramen and Ramen.MealById then
+		local meal = Ramen.MealById[mealId]
+		if meal and meal.text then
+			return tostring(meal.text)
 		end
 	end
-	if #options == 0 then
-		options = { "DRAGON BUN (x0)  -  +12% ATK, +12% HP" }
-		foodDisplayToId[options[1]] = "dragonbun"
+	return ""
+end
+
+local function foodIds()
+	local ids = {}
+	if Ramen and type(Ramen.Meals) == "table" then
+		for _, meal in ipairs(Ramen.Meals) do
+			if meal and meal.id then
+				table.insert(ids, meal.id)
+			end
+		end
 	end
-	return options
+	if #ids == 0 then
+		ids = { "dragonbun" }
+	end
+	return ids
+end
+
+-- Step the selected food forward / back through the dish list. The food
+-- picker used to be a Rayfield dropdown, but with 10 long options the
+-- list is taller than Rayfield's fixed 180 px dropdown, so on mobile the
+-- open list traps input and the whole UI stops responding. Plain buttons
+-- cannot trap input, so picking is a step button now.
+local function foodCycle(dir)
+	local ids = foodIds()
+	local at = 1
+	for i, id in ipairs(ids) do
+		if id == CFG.eatFood then
+			at = i
+			break
+		end
+	end
+	at = ((at - 1 + dir) % #ids) + 1
+	CFG.eatFood = ids[at]
+	FOOD.nextTryAt = 0
+	FOOD.lastMsg = "food: " .. foodName(CFG.eatFood)
+	refreshFoodStatus()
 end
 
 local function callRamen(action, a, b)
@@ -1001,8 +1046,10 @@ local function refreshFoodStatus()
 		return
 	end
 	local meal, left = activeMeal()
+	local buff = foodBuffText(CFG.eatFood)
 	local lines = {
 		"eating: " .. foodName(CFG.eatFood) .. " (x" .. tostring(foodOwned(CFG.eatFood)) .. " owned)"
+			.. (buff ~= "" and ("  -  " .. buff) or "")
 			.. (meal and ("   -   now: " .. tostring(meal.name) .. " " .. rushClock(left) .. " left") or "   -   no meal active"),
 		"this session: " .. tostring(FOOD.eats) .. " eaten",
 		"last: " .. tostring(FOOD.lastMsg),
@@ -1947,14 +1994,14 @@ FarmTab:CreateDropdown({
 FarmTab:CreateSection("Story")
 
 FarmTab:CreateSlider({
-    Name = "Story stage",
-    Range = { 1, storyMaxStage() },
-    Increment = 1,
+    Name = "Story stage (boss stages only)",
+    Range = { 5, storyBossStage(storyMaxStage()) },
+    Increment = 5,
     Suffix = "",
-    CurrentValue = CFG.storyStage,
+    CurrentValue = storyBossStage(CFG.storyStage),
     Flag = "storyStage",
     Callback = function(value)
-        CFG.storyStage = math.floor(value)
+        CFG.storyStage = storyBossStage(value)
         refreshStoryStageText()
         refreshFarmStatus()
     end,
@@ -1996,8 +2043,9 @@ FarmTab:CreateParagraph({
         .. "leaves any story run or raid first. Boss Raid creates a solo lobby with "
         .. "Raid:InvokeServer(\"create\", difficulty, boss) then \"start\", and repeats "
         .. "after each raidend - the boss list follows the game's own rotation. Story "
-        .. "starts the selected stage with Story:InvokeServer(\"start\", stage, "
-        .. "difficulty) and repeats the same stage after each storyend. A run that is "
+        .. "farms only the 5th stage of a chapter, the boss stage (1-5, 2-5, ...): it "
+        .. "starts that stage with Story:InvokeServer(\"start\", stage, "
+        .. "difficulty) and repeats the same boss stage after each storyend. A run that is "
         .. "already going (yours or the loop's) is fought, never re-entered. When the "
         .. "hourly Boss Rush is due, the farm holds the slot open for it, and the rush "
         .. "leaves any active story run or raid before it starts.",
@@ -2028,25 +2076,17 @@ FoodTab:CreateToggle({
     end,
 })
 
-FoodTab:CreateDropdown({
-    Name = "Food",
-    Options = foodOptions(),
-    CurrentOption = { foodDisplay(CFG.eatFood) },
-    Flag = "eatFood",
-    Callback = function(option)
-        local picked = option
-        if type(picked) == "table" then
-            picked = picked[1]
-        end
-        if type(picked) == "string" then
-            local id = foodDisplayToId[picked]
-            if id then
-                CFG.eatFood = id
-                FOOD.nextTryAt = 0
-                FOOD.lastMsg = "food: " .. foodName(CFG.eatFood)
-                refreshFoodStatus()
-            end
-        end
+FoodTab:CreateButton({
+    Name = "◀ Prev food",
+    Callback = function()
+        foodCycle(-1)
+    end,
+})
+
+FoodTab:CreateButton({
+    Name = "Next food ▶",
+    Callback = function()
+        foodCycle(1)
     end,
 })
 
