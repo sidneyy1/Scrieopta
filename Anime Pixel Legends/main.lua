@@ -286,6 +286,8 @@ local function onBattle(key, payload)
 		local gems = tonumber(payload.gems)
 		if gems then RUSH.gems = math.floor(gems) end
 		if CFG.bossRush then
+			-- A beast fell, so a rush is definitely in progress.
+			RUSH.phase = "running"
 			RUSH.lastMsg = "beast " .. tostring(RUSH.boss) .. "/10 down, continuing"
 			callRush("continue")
 			refreshRushStatus()
@@ -297,6 +299,10 @@ local function onBattle(key, payload)
 		local result = tostring(payload.result or "?")
 		if result == "clear" then
 			RUSH.clears = RUSH.clears + 1
+			-- The 1-hour rest starts now; the loop times the next run off
+			-- this instead of the server's rushClearAt, so a stale Data
+			-- payload cannot stall the repeat.
+			RUSH.clearedAt = os.time()
 			local eggs = tonumber(payload.beastEgg)
 			RUSH.eggs = RUSH.eggs + (eggs and eggs > 0 and math.floor(eggs) or 1)
 			RUSH.lastMsg = "RUSH CLEARED 10/10 - beast egg banked"
@@ -373,8 +379,9 @@ RUSH = {
 	clears = 0,
 	losses = 0,
 	eggs = 0, -- beast eggs banked this session
-	lastMsg = "off",
+	lastMsg = "auto rush is off",
 	nextTryAt = 0,
+	clearedAt = nil, -- os.time() of the last observed 10/10 clear, this session
 }
 
 local function attachData()
@@ -449,16 +456,41 @@ callRush = function(action, arg)
 	return result
 end
 
+-- Seconds until the beasts are ready again, from the clear this session if
+-- one was observed, else from the server's rushClearAt. The local clear
+-- time is the reliable one: it does not depend on the Data remote sending
+-- an updated rushClearAt after the clear, which is what left the old code
+-- waiting forever (it kept reading a stale rest and never retried).
+local function rushRestSeconds()
+	if RUSH.clearedAt and RUSH.clearedAt > 0 then
+		return math.max(0, RUSH.clearedAt + 3600 - os.time())
+	end
+	return rushRestLeft()
+end
+
+-- Is a rush start allowed right now? A clear observed this session sets a
+-- local 1-hour timer from the real clear time. Otherwise the server's rest
+-- decides, and with no server data at all the start is attempted and the
+-- server refuses (with its message) if the beasts are still resting.
+local function rushReady()
+	if RUSH.clearedAt and RUSH.clearedAt > 0 then
+		return os.time() >= RUSH.clearedAt + 3600
+	end
+	local rest = rushRestLeft()
+	return rest == nil or rest <= 0
+end
+
 refreshRushStatus = function()
 	if not rushParagraph then
 		return
 	end
-	local rest = rushRestLeft()
+	local rest = rushRestSeconds()
 	local best = 0
 	if PLAYER_DATA and type(PLAYER_DATA.rush) == "table" then
 		best = tonumber(PLAYER_DATA.rush[RUSH_ID]) or 0
 	end
 	local lines = {
+		"auto rush: " .. (CFG.bossRush and "ON" or "OFF"),
 		"state: " .. RUSH.phase
 			.. (RUSH.phase == "running" and ("  -  beast " .. tostring(RUSH.boss) .. "/" .. tostring(RUSH.of)) or "")
 			.. (RUSH.phase == "cooldown" and rest ~= nil and ("  -  beasts rest for " .. rushClock(rest)) or ""),
@@ -466,7 +498,6 @@ refreshRushStatus = function()
 		"this session: " .. tostring(RUSH.runs) .. " runs, " .. tostring(RUSH.clears) .. " clears, "
 			.. tostring(RUSH.losses) .. " losses, " .. tostring(RUSH.eggs) .. " beast egg(s)",
 		"last: " .. tostring(RUSH.lastMsg),
-		(rest == nil and "waiting for player data (join / play a battle first)..." or ""),
 	}
 	rushParagraph:Set({
 		Title = "Boss Rush status",
@@ -479,15 +510,16 @@ local function rushTryStart()
 		RUSH.phase = "running"
 		return true
 	end
-	local rest = rushRestLeft()
-	if rest == nil then
-		RUSH.lastMsg = "no player data yet - waiting"
-		refreshRushStatus()
-		return false
-	end
-	if rest > 0 then
+	if not rushReady() then
+		local rest = rushRestSeconds()
 		RUSH.phase = "cooldown"
-		RUSH.lastMsg = "beasts resting, back in " .. rushClock(rest)
+		if rest ~= nil then
+			RUSH.lastMsg = "beasts resting, back in " .. rushClock(rest)
+		else
+			RUSH.lastMsg = "beasts resting - waiting for player data"
+		end
+		-- Check again in a minute, not every second.
+		RUSH.nextTryAt = os.clock() + 60
 		refreshRushStatus()
 		return false
 	end
@@ -527,23 +559,31 @@ local function startRushLoop()
 		while true do
 			if CFG.bossRush then
 				if BUS.mode == "boss rush" then
-					if RUSH.phase ~= "running" then
+					-- In a rush: combat on. Only promote idle to running:
+					-- an end event sets cooldown, and the mode flag lags
+					-- the end by a tick, so promoting cooldown back to
+					-- running would resurrect a finished run.
+					if RUSH.phase == "idle" then
 						RUSH.phase = "running"
-						CFG.autoUlt = true
-						CFG.autoTarget = true
+					end
+					CFG.autoUlt = true
+					CFG.autoTarget = true
+					if RUSH.phase == "running" then
 						RUSH.lastMsg = "in a rush - beast " .. tostring(RUSH.boss) .. "/10"
 					end
 				elseif RUSH.phase == "running" then
 					-- Run ended without a rushend (rejoin, leave): fall back to cooldown.
 					RUSH.phase = "cooldown"
 				else
-					RUSH.phase = rushRestLeft() == 0 and "idle" or "cooldown"
+					RUSH.phase = rushReady() and "idle" or "cooldown"
 					if os.clock() >= RUSH.nextTryAt then
 						rushTryStart()
 					end
 				end
-				refreshRushStatus()
 			end
+			-- Refresh every tick whether the toggle is on or off, so the
+			-- status always shows the real state instead of a stale "off".
+			refreshRushStatus()
 			task.wait(1)
 		end
 	end)
@@ -895,7 +935,7 @@ local function startFarmLoop()
 						CFG.autoUlt = true
 						CFG.autoTarget = true
 					end
-				elseif CFG.bossRush and rushRestLeft() == 0 then
+				elseif CFG.bossRush and rushReady() then
 					-- A rush is due: hold the slot open for it instead of
 					-- starting a fresh farm run it would have to leave.
 					FARM.lastMsg = "holding slot - boss rush is due"
@@ -1858,7 +1898,7 @@ BossRushTab:CreateToggle({
             notify("Boss Rush", "Auto rush on: runs 1-10, banks the egg, repeats hourly.", 4)
         else
             RUSH.phase = "idle"
-            RUSH.lastMsg = "off"
+            RUSH.lastMsg = "auto rush is off"
             refreshRushStatus()
         end
     end,
@@ -1866,7 +1906,7 @@ BossRushTab:CreateToggle({
 
 rushParagraph = BossRushTab:CreateParagraph({
     Title = "Boss Rush status",
-    Content = "off",
+    Content = "auto rush is off",
 })
 
 BossRushTab:CreateButton({
@@ -2551,6 +2591,9 @@ local function boot()
     startFarmLoop()
     startPaceLoop()
     startFoodLoop()
+    refreshRushStatus()
+    refreshFarmStatus()
+    refreshFoodStatus()
 
     local espClock, statusClock = 0, 0
 
