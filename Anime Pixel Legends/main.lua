@@ -975,6 +975,9 @@ local function activeMeal()
 	return nil, 0
 end
 
+local refreshFoodStatus -- forward declaration: foodCycle (below) calls it,
+-- but its body is defined after callRamen
+
 local function foodBuffText(mealId)
 	if Ramen and Ramen.MealById then
 		local meal = Ramen.MealById[mealId]
@@ -1041,7 +1044,7 @@ local function callRamen(action, a, b)
 	return result
 end
 
-local function refreshFoodStatus()
+refreshFoodStatus = function()
 	if not foodParagraph then
 		return
 	end
