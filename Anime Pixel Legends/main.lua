@@ -34,6 +34,9 @@
 	Tab 7  Farm     : pick one mode to farm - Infinite Floors, Boss Raid (boss +
 	         difficulty), or Story (stage + difficulty). The rush leaves any
 	         active story run / raid before it starts.
+	Tab 8  Food     : auto eat the selected dish whenever the server allows it
+	         (4h or less left - each eat adds 1h, cap 5h). Never replaces a
+	         different active meal.
 
 	Usage:
 	  loadstring(game:HttpGet("https://raw.githubusercontent.com/Rigu3l/Scrieopta/main/Anime%20Pixel%20Legends/main.lua"))()
@@ -87,6 +90,7 @@ local Sync = req(ClientFolder, "Sync")
 local BossRush = req(Shared, "BossRush")
 local Raid = req(Shared, "Raid")
 local Story = req(Shared, "Story")
+local Ramen = req(Shared, "Ramen")
 -- BannerUI and FX are already required by Client.UI at boot, so these are the live tables.
 local BannerUI = req(ClientFolder, "BannerUI")
 local FX = req(ClientFolder, "FX")
@@ -125,6 +129,8 @@ local CFG = {
 	raidDiff = 1,
 	storyStage = 1,
 	storyDiff = 1,
+	autoEat = false,
+	eatFood = "dragonbun",
 	menu = true,
 }
 
@@ -133,6 +139,7 @@ local ULT_READY = 100 -- Special button gate in Client.UI before it fires
 local rushParagraph = nil -- Boss Rush status paragraph, assigned in the UI section
 local farmParagraph = nil -- Farm status paragraph, assigned in the UI section
 local storyStageParagraph = nil -- Selected story stage line, assigned in the UI section
+local foodParagraph = nil -- Food status paragraph, assigned in the UI section
 
 -- ---------------------------------------------------------------- remotes
 
@@ -876,6 +883,207 @@ local function startFarmLoop()
 	end)
 end
 
+-- ---------------------------------------------------------------- auto eat food
+--
+-- Protocol, read out of the UPD3 dump (Shared/Ramen, Client/RamenUI):
+--   * Dishes are Ramen.Meals (10): onigiri, dango, taiyaki, ramen, meatbone,
+--     sushi, firecurry, shavedice, dragonbun, parfait. Each has buff stats
+--     and an ingredient cost; cooking is a separate UI flow, this only eats
+--     dishes the player already owns (data().foods[mealId]).
+--   * Active meal is data().meal = {k = mealId, untilT = expiry}; the
+--     helper Ramen.Meal(data) returns (mealDef, secondsLeft).
+--   * Eat is Ramen:InvokeServer("eat", mealId, isSameMeal) -> {ok = true,
+--     left = <seconds left>, stacked = <bool>} or {ok = false, msg} or
+--     {need = "replace"} when a DIFFERENT meal is active (replacing it
+--     LOSES its remaining time, the game's UI asks first - this loop never
+--     confirms a replace, it waits for the active meal to run out).
+--   * Each eat adds Ramen.Duration = 3600 s (1h); the total caps at
+--     Ramen.MaxTime = 18000 s (5h). So the server refuses once the time
+--     left is above 18000 - 3600 = 14400 s (4h): eat only when the time
+--     left is at or under 4h, which tops the buff back up toward 5h.
+
+local FOOD = {
+	eats = 0,
+	lastMsg = "off",
+	nextTryAt = 0,
+}
+
+local function foodDuration()
+	return (Ramen and tonumber(Ramen.Duration)) or 3600
+end
+
+local function foodMaxTime()
+	return (Ramen and tonumber(Ramen.MaxTime)) or 18000
+end
+
+local function foodEatWindow()
+	return foodMaxTime() - foodDuration() -- 14400 s (4h): eat at or under this
+end
+
+local function foodName(mealId)
+	if Ramen and Ramen.MealById then
+		local meal = Ramen.MealById[mealId]
+		if meal and meal.name then
+			return tostring(meal.name)
+		end
+	end
+	return tostring(mealId)
+end
+
+local function foodOwned(mealId)
+	if Ramen and PLAYER_DATA then
+		return Ramen.Food(PLAYER_DATA, mealId)
+	end
+	return 0
+end
+
+local function activeMeal()
+	if Ramen and PLAYER_DATA then
+		local ok, meal, left = pcall(function()
+			return Ramen.Meal(PLAYER_DATA)
+		end)
+		if ok then
+			return meal, tonumber(left) or 0
+		end
+	end
+	return nil, 0
+end
+
+local function foodDisplay(mealId)
+	local meal = Ramen and Ramen.MealById and Ramen.MealById[mealId] or nil
+	local name = meal and meal.name or mealId
+	local text = meal and meal.text or ""
+	return tostring(name) .. " (x" .. tostring(foodOwned(mealId)) .. ")"
+		.. (text ~= "" and ("  -  " .. tostring(text)) or "")
+end
+
+local foodDisplayToId = {}
+
+local function foodOptions()
+	local options = {}
+	foodDisplayToId = {}
+	if Ramen and type(Ramen.Meals) == "table" then
+		for _, meal in ipairs(Ramen.Meals) do
+			local display = foodDisplay(meal.id)
+			table.insert(options, display)
+			foodDisplayToId[display] = meal.id
+		end
+	end
+	if #options == 0 then
+		options = { "DRAGON BUN (x0)  -  +12% ATK, +12% HP" }
+		foodDisplayToId[options[1]] = "dragonbun"
+	end
+	return options
+end
+
+local function callRamen(action, a, b)
+	local remote = Remote("Ramen")
+	if not remote then
+		FOOD.lastMsg = "Ramen remote missing"
+		return nil
+	end
+	local ok, result = pcall(function()
+		return remote:InvokeServer(action, a, b)
+	end)
+	if not ok then
+		FOOD.lastMsg = "Ramen:" .. action .. " failed: " .. tostring(result)
+		return nil
+	end
+	if type(result) == "table" and not result.ok and result.msg then
+		FOOD.lastMsg = tostring(result.msg)
+		return result
+	end
+	return result
+end
+
+local function refreshFoodStatus()
+	if not foodParagraph then
+		return
+	end
+	local meal, left = activeMeal()
+	local lines = {
+		"eating: " .. foodName(CFG.eatFood) .. " (x" .. tostring(foodOwned(CFG.eatFood)) .. " owned)"
+			.. (meal and ("   -   now: " .. tostring(meal.name) .. " " .. rushClock(left) .. " left") or "   -   no meal active"),
+		"this session: " .. tostring(FOOD.eats) .. " eaten",
+		"last: " .. tostring(FOOD.lastMsg),
+		(CFG.autoEat and "" or "auto eat is off"),
+	}
+	foodParagraph:Set({
+		Title = "Food status",
+		Content = table.concat(lines, "\n"),
+	})
+end
+
+local function foodTryEat()
+	if not CFG.autoEat then
+		return false
+	end
+	if os.clock() < FOOD.nextTryAt then
+		return false
+	end
+	local mealId = CFG.eatFood
+	if foodOwned(mealId) < 1 then
+		FOOD.lastMsg = "you have no " .. foodName(mealId) .. " - cook one first"
+		FOOD.nextTryAt = os.clock() + 30
+		refreshFoodStatus()
+		return false
+	end
+	local active, left = activeMeal()
+	if active and active.id ~= mealId then
+		-- A different meal is active: eating would replace it and LOSE its
+		-- remaining time, so wait for it to run out instead.
+		FOOD.lastMsg = tostring(active.name) .. " is active (" .. rushClock(left)
+			.. " left) - waiting for it to end"
+		FOOD.nextTryAt = os.clock() + math.max(30, left)
+		refreshFoodStatus()
+		return false
+	end
+	if active and left > foodEatWindow() then
+		-- Above 4h left: the server refuses, since one more hour would pass
+		-- the 5h cap. Wait until it decays to 4h, then top it up.
+		FOOD.lastMsg = tostring(active.name) .. " has " .. rushClock(left)
+			.. " left - above 4h, waiting"
+		FOOD.nextTryAt = os.clock() + (left - foodEatWindow())
+		refreshFoodStatus()
+		return false
+	end
+	-- Mirror the game's own first eat call: same-meal flag false, the
+	-- server answers {need = "replace"} for a different active meal.
+	local result = callRamen("eat", mealId, false)
+	if result and result.ok then
+		FOOD.eats = FOOD.eats + 1
+		FOOD.lastMsg = "ate " .. foodName(mealId) .. " - "
+			.. rushClock(tonumber(result.left) or foodDuration()) .. " in all"
+		FOOD.nextTryAt = os.clock() + 30
+	elseif result and result.need == "replace" then
+		-- Server wants a replace confirm: never confirm it, wait it out.
+		FOOD.lastMsg = "a different meal is active - waiting for it to end"
+		FOOD.nextTryAt = os.clock() + 60
+	else
+		-- Refused (or the call failed): back off, the message is the reason.
+		FOOD.nextTryAt = os.clock() + 60
+	end
+	refreshFoodStatus()
+	return result and result.ok == true
+end
+
+local foodThread = nil
+
+local function startFoodLoop()
+	if foodThread then
+		return
+	end
+	foodThread = task.spawn(function()
+		while true do
+			if CFG.autoEat then
+				foodTryEat()
+				refreshFoodStatus()
+			end
+			task.wait(5)
+		end
+	end)
+end
+
 -- ---------------------------------------------------------------- field helpers
 
 local function views()
@@ -1496,6 +1704,7 @@ local DebugTab = Window:CreateTab("Debug", 4483362458)
 local SessionTab = Window:CreateTab("Session", 4483362458)
 local BossRushTab = Window:CreateTab("Boss Rush", 4483362458)
 local FarmTab = Window:CreateTab("Farm", 4483362458)
+local FoodTab = Window:CreateTab("Food", 4483362458)
 
 local function notify(title, content, duration)
     Rayfield:Notify({
@@ -1792,6 +2001,82 @@ FarmTab:CreateParagraph({
         .. "already going (yours or the loop's) is fought, never re-entered. When the "
         .. "hourly Boss Rush is due, the farm holds the slot open for it, and the rush "
         .. "leaves any active story run or raid before it starts.",
+})
+
+----------------------------------------------------------------------
+-- Food tab
+----------------------------------------------------------------------
+
+FoodTab:CreateSection("Auto eat")
+
+FoodTab:CreateToggle({
+    Name = "Auto Eat Food",
+    CurrentValue = CFG.autoEat,
+    Flag = "autoEat",
+    Callback = function(enabled)
+        CFG.autoEat = enabled
+        if enabled then
+            startFoodLoop()
+            FOOD.nextTryAt = 0
+            FOOD.lastMsg = "auto eat on - " .. foodName(CFG.eatFood)
+            refreshFoodStatus()
+            notify("Food", "Auto eat on: " .. foodName(CFG.eatFood) .. ".", 4)
+        else
+            FOOD.lastMsg = "off"
+            refreshFoodStatus()
+        end
+    end,
+})
+
+FoodTab:CreateDropdown({
+    Name = "Food",
+    Options = foodOptions(),
+    CurrentOption = { foodDisplay(CFG.eatFood) },
+    Flag = "eatFood",
+    Callback = function(option)
+        local picked = option
+        if type(picked) == "table" then
+            picked = picked[1]
+        end
+        if type(picked) == "string" then
+            local id = foodDisplayToId[picked]
+            if id then
+                CFG.eatFood = id
+                FOOD.nextTryAt = 0
+                FOOD.lastMsg = "food: " .. foodName(CFG.eatFood)
+                refreshFoodStatus()
+            end
+        end
+    end,
+})
+
+foodParagraph = FoodTab:CreateParagraph({
+    Title = "Food status",
+    Content = "off",
+})
+
+FoodTab:CreateButton({
+    Name = "Eat Now",
+    Callback = function()
+        if not CFG.autoEat then
+            CFG.autoEat = true
+            startFoodLoop()
+            notify("Food", "Auto eat turned on.", 3)
+        end
+        FOOD.nextTryAt = 0
+        foodTryEat()
+    end,
+})
+
+FoodTab:CreateParagraph({
+    Title = "How it works",
+    Content = "Each eat adds 1 hour to the meal, and the total caps at 5 hours, so the "
+        .. "game refuses once more than 4 hours are left. This loop eats the selected "
+        .. "food the moment it is allowed (4 hours or less left), keeping the buff "
+        .. "topped up toward 5 hours. If a different meal is active it waits instead "
+        .. "of replacing it, since replacing throws the remaining time away. It only "
+        .. "eats food you already own - cook in the game's Ramen menu first if the "
+        .. "count is 0.",
 })
 
 ----------------------------------------------------------------------
@@ -2092,6 +2377,7 @@ local function teardown()
     CFG.autoTarget = false
     CFG.bossRush = false
     CFG.autoFarm = false
+    CFG.autoEat = false
     CFG.paceOverride = false
     CFG.syncShield = false
     CFG.skipSummonAnim = false
@@ -2165,6 +2451,7 @@ shared.APL = {
     bus = BUS,
     rush = RUSH,
     farm = FARM,
+    food = FOOD,
     views = views,
     applyPace = applyPace,
     applyShield = applyShield,
@@ -2220,6 +2507,7 @@ local function boot()
     startRushLoop()
     startFarmLoop()
     startPaceLoop()
+    startFoodLoop()
 
     local espClock, statusClock = 0, 0
 
