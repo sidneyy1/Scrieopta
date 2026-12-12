@@ -28,7 +28,8 @@
 	Tab 2  Visuals : per-unit ESP tags
 	Tab 3  Speed   : local Clock pacing, the Setting speed request, desync shield
 	Tab 4  Debug   : battle bus log, focused-unit inspect, Field dump
-	Tab 5  Session : identifiers, module load state, unload
+	Tab 5  Session : anti-AFK (on by default), identifiers, module load state,
+	         unload
 	Tab 6  Boss Rush: hourly auto run - start "bijuu" 1-10, auto-continue each win,
 	         bank the pile on clear (beast egg), wait out the 3600s rest, repeat.
 	Tab 7  Farm     : pick one mode to farm - Infinite Floors, Boss Raid (boss +
@@ -132,6 +133,7 @@ local CFG = {
 	storyDiff = 1,
 	autoEat = false,
 	eatFood = "dragonbun",
+	antiAfk = true, -- on by default: reset the idle timer so AFK farming is not kicked
 	menu = true,
 }
 
@@ -141,6 +143,7 @@ local rushParagraph = nil -- Boss Rush status paragraph, assigned in the UI sect
 local farmParagraph = nil -- Farm status paragraph, assigned in the UI section
 local storyStageParagraph = nil -- Selected story stage line, assigned in the UI section
 local foodParagraph = nil -- Food status paragraph, assigned in the UI section
+local antiAfkParagraph = nil -- Anti-AFK status paragraph, assigned in the UI section
 
 -- ---------------------------------------------------------------- remotes
 
@@ -1172,6 +1175,116 @@ local function startFoodLoop()
 			task.wait(5)
 		end
 	end)
+end
+
+-- ---------------------------------------------------------------- anti afk
+--
+-- Roblox kicks a player after about 20 minutes without input. The idle
+-- timer is reset by a simulated input: the standard poke is VirtualUser
+-- (CaptureController + a click), fired from LocalPlayer.Idled, which the
+-- engine raises while the player is idle. A periodic backup covers the
+-- case where Idled never fires on this executor: if no real input has
+-- been seen for 4 minutes, poke anyway. On by default so a farming
+-- session can be left alone; the Session tab has the toggle.
+
+local ANTI_AFK = {
+	resets = 0,
+	lastResetAt = nil, -- os.time() of the last idle-timer reset
+	lastInputAt = os.clock(), -- last real input (or poke), for the backup
+}
+
+local antiAfkIdleConn = nil
+local antiAfkInputConn = nil
+local antiAfkThread = nil
+local refreshAntiAfkStatus
+
+local function antiAfkPoke()
+	local ok = pcall(function()
+		local vu = game:GetService("VirtualUser")
+		vu:CaptureController()
+		vu:ClickButton2(Vector2.new())
+	end)
+	if not ok then
+		ok = pcall(function()
+			local vim = game:GetService("VirtualInputManager")
+			vim:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
+			vim:SendKeyEvent(false, Enum.KeyCode.Space, false, game)
+		end)
+	end
+	if ok then
+		ANTI_AFK.resets = ANTI_AFK.resets + 1
+		ANTI_AFK.lastResetAt = os.time()
+		ANTI_AFK.lastInputAt = os.clock()
+		if refreshAntiAfkStatus then
+			refreshAntiAfkStatus()
+		end
+	end
+	return ok
+end
+
+refreshAntiAfkStatus = function()
+	if not antiAfkParagraph then
+		return
+	end
+	local last = "none yet"
+	if ANTI_AFK.lastResetAt then
+		last = os.date("%H:%M:%S", ANTI_AFK.lastResetAt)
+	end
+	antiAfkParagraph:Set({
+		Title = "Anti-AFK status",
+		Content = "anti-afk: " .. (CFG.antiAfk and "ON" or "OFF")
+			.. "\nidle timer resets: " .. tostring(ANTI_AFK.resets)
+			.. " (last " .. last .. ")"
+			.. "\n" .. (CFG.antiAfk
+				and "you can AFK - the 20 minute idle kick will not hit"
+				or "turn it on to AFK without getting kicked"),
+	})
+end
+
+local function startAntiAfk()
+	if antiAfkThread then
+		return
+	end
+	-- Primary: the engine's own idle signal.
+	pcall(function()
+		antiAfkIdleConn = LP.Idled:Connect(function()
+			if CFG.antiAfk then
+				antiAfkPoke()
+			end
+		end)
+	end)
+	-- Track real input so the backup only pokes while actually AFK.
+	pcall(function()
+		antiAfkInputConn = game:GetService("UserInputService").InputBegan:Connect(function()
+			ANTI_AFK.lastInputAt = os.clock()
+		end)
+	end)
+	-- Backup: if no input for 4 minutes and anti-afk is on, poke anyway
+	-- (in case Idled never fires on this executor).
+	antiAfkThread = task.spawn(function()
+		while true do
+			if CFG.antiAfk and os.clock() - ANTI_AFK.lastInputAt >= 240 then
+				antiAfkPoke()
+			end
+			task.wait(10)
+		end
+	end)
+end
+
+local function stopAntiAfk()
+	if antiAfkIdleConn then
+		pcall(function()
+			antiAfkIdleConn:Disconnect()
+		end)
+		antiAfkIdleConn = nil
+	end
+	if antiAfkInputConn then
+		pcall(function()
+			antiAfkInputConn:Disconnect()
+		end)
+		antiAfkInputConn = nil
+	end
+	-- The backup thread keeps running but no-ops while CFG.antiAfk is off.
 end
 
 -- ---------------------------------------------------------------- field helpers
@@ -2428,6 +2541,36 @@ statusParagraph = DebugTab:CreateParagraph({
 -- Session tab
 ----------------------------------------------------------------------
 
+SessionTab:CreateSection("Anti-AFK")
+
+SessionTab:CreateToggle({
+    Name = "Anti-AFK",
+    CurrentValue = CFG.antiAfk,
+    Flag = "antiAfk",
+    Callback = function(enabled)
+        CFG.antiAfk = enabled
+        if enabled then
+            startAntiAfk()
+            ANTI_AFK.lastInputAt = os.clock()
+        end
+        refreshAntiAfkStatus()
+        notify("Anti-AFK", enabled and "Anti-AFK on: you can AFK without getting kicked." or "Anti-AFK off.", 4)
+    end,
+})
+
+antiAfkParagraph = SessionTab:CreateParagraph({
+    Title = "Anti-AFK status",
+    Content = "anti-afk: ON",
+})
+
+SessionTab:CreateButton({
+    Name = "Reset idle timer now",
+    Callback = function()
+        antiAfkPoke()
+        notify("Anti-AFK", "Idle timer reset (" .. tostring(ANTI_AFK.resets) .. " total).", 3)
+    end,
+})
+
 SessionTab:CreateSection("Game")
 
 SessionTab:CreateParagraph({
@@ -2461,6 +2604,7 @@ local function teardown()
     CFG.bossRush = false
     CFG.autoFarm = false
     CFG.autoEat = false
+    CFG.antiAfk = false
     CFG.paceOverride = false
     CFG.syncShield = false
     CFG.skipSummonAnim = false
@@ -2489,6 +2633,8 @@ local function teardown()
         end)
         dataConn = nil
     end
+
+    stopAntiAfk()
 
     -- Tags are parented to the unit models, so the ESP root alone does not take them.
     for root, frame in pairs(ESP_LABELS) do
@@ -2535,6 +2681,7 @@ shared.APL = {
     rush = RUSH,
     farm = FARM,
     food = FOOD,
+    antiAfk = ANTI_AFK,
     views = views,
     applyPace = applyPace,
     applyShield = applyShield,
@@ -2591,9 +2738,11 @@ local function boot()
     startFarmLoop()
     startPaceLoop()
     startFoodLoop()
+    startAntiAfk()
     refreshRushStatus()
     refreshFarmStatus()
     refreshFoodStatus()
+    refreshAntiAfkStatus()
 
     local espClock, statusClock = 0, 0
 
