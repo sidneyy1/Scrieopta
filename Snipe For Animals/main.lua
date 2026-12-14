@@ -14,8 +14,10 @@
 
 	Unload button removes the UI and stops every loop.
 
-	Inventory tab: Auto Equip Best (GunShopEquip + GunShop.best) and Auto Sell
-	(finds the sell remote by name and prints which one it uses).
+	Inventory tab: Auto Equip Best and Auto Sell. Both use the EggAction remote:
+		EggAction:FireServer("EquipBest")
+		EggAction:FireServer("SellAll")
+	These two calls were caught in RemoteSpy on the live game.
 ]]
 
 local Players = game:GetService("Players")
@@ -31,7 +33,7 @@ local LocalPlayer = Players.LocalPlayer
 ---------------------------------------------------------------------------
 
 local BUILD = "2026-12-14"
-local CHANGES = "Unload at top of Session - Inventory tab: Auto Equip Best + Auto Sell - auto shoot logs each shot"
+local CHANGES = "Equip Best + Sell All now use EggAction (RemoteSpy) - auto shoot logs each shot - Unload at top of Session"
 
 -- Re-execution guard: one window per session.
 local shared = getgenv and getgenv() or _G
@@ -76,7 +78,6 @@ local ShotFx = Remotes:FindFirstChild("ShotFx")
 local ShotTarget = Remotes:FindFirstChild("ShotTarget")
 local HerdShoot = Remotes:FindFirstChild("HerdShoot")
 local ScopeUse = Remotes:FindFirstChild("ScopeUse")
-local GunShopEquip = Remotes:FindFirstChild("GunShopEquip")
 local HerdRefused = Remotes:FindFirstChild("HerdRefused")
 local CatchAnnounce = Remotes:FindFirstChild("CatchAnnounce")
 
@@ -629,152 +630,54 @@ end
 -- inventory: equip best gun + sell
 ---------------------------------------------------------------------------
 
--- Remote names change between updates, so the sell remote is found by name
--- instead of being hard-coded. The exact name is printed at load, and the
--- Session tab has a button that lists every remote.
-local function remotesMatching(word)
-	local out = {}
-	local lowerWord = string.lower(word)
-	for _, inst in ipairs(Remotes:GetChildren()) do
-		local isRemote = inst:IsA("RemoteEvent") or inst:IsA("RemoteFunction")
-		if isRemote and string.find(string.lower(inst.Name), lowerWord, 1, true) then
-			out[#out + 1] = inst
-		end
-	end
-	table.sort(out, function(a, b)
-		return #a.Name < #b.Name
-	end)
-	return out
-end
+-- Verified in RemoteSpy on the live game:
+--   ReplicatedStorage.Remotes.EggAction:FireServer("EquipBest")
+--   ReplicatedStorage.Remotes.EggAction:FireServer("SellAll")
+-- One remote does both jobs. The first argument picks the action.
+local EggAction = Remotes:FindFirstChild("EggAction")
 
-local function pickRemote(list, preferred)
-	local byName = {}
-	for _, inst in ipairs(list) do
-		byName[inst.Name] = inst
-	end
-	for _, name in ipairs(preferred) do
-		if byName[name] then
-			return byName[name]
-		end
-	end
-	return list[1]
-end
-
-local SELL_NAMES = {
-	"SellAll", "SellAnimals", "AnimalSell", "SellAllAnimals",
-	"SellCatch", "SellInventory", "Sell",
-}
-
-local sellRemote = pickRemote(remotesMatching("sell"), SELL_NAMES)
-
-if sellRemote then
-	print("[Snipe] sell remote: " .. sellRemote.Name .. " (" .. sellRemote.ClassName .. ")")
+if EggAction then
+	print("[Snipe] EggAction found - equip best and sell are ready")
 else
-	warn("[Snipe] no sell remote found - open Session and press List remotes")
+	warn("[Snipe] EggAction remote missing - equip best and sell will not work")
 end
 
-if not GunShopEquip then
-	warn("[Snipe] GunShopEquip remote missing - equip best will not work")
-end
-
-local function gunList()
-	if not GunShop or not GunShop.ById then
-		return {}
-	end
-	local list = {}
-	for _, gun in pairs(GunShop.ById) do
-		if type(gun) == "table" and gun.Id then
-			list[#list + 1] = gun
-		end
-	end
-	table.sort(list, function(a, b)
-		return (a.Order or 0) < (b.Order or 0)
-	end)
-	return list
-end
-
-local function ownedMap()
-	if not GunShop or not GunShop.owned then
-		return nil
-	end
-	local ok, owned = pcall(GunShop.owned, LocalPlayer)
-	if ok and type(owned) == "table" then
-		return owned
-	end
-	return nil
-end
-
-local function equippedGunId()
-	return LocalPlayer:GetAttribute("GunId")
-end
-
--- Equips the strongest gun you own. GunShop.best() is the game's own pick;
--- the Order walk is the fallback when that function is missing.
+-- Equips the strongest gun the player owns. The server chooses the gun, so the
+-- client only sends the action name. GunShop.best is used for the label only.
 local function equipBest()
-	if not GunShopEquip then
-		return false, "GunShopEquip remote missing"
+	if not EggAction then
+		return false, "EggAction remote missing"
 	end
-
+	local ok, err = pcall(function()
+		EggAction:FireServer("EquipBest")
+	end)
+	if not ok then
+		return false, "equip call failed: " .. tostring(err)
+	end
+	local name = "EquipBest"
 	if GunShop and GunShop.best then
-		local ok, gun = pcall(GunShop.best, LocalPlayer)
-		if ok and type(gun) == "table" and gun.Id then
-			local name = tostring(gun.Name or gun.Id)
-			if equippedGunId() ~= gun.Id then
-				pcall(function()
-					GunShopEquip:FireServer(gun.Id)
-				end)
-				stats.lastEquip = name
-				return true, name
-			end
-			stats.lastEquip = name
-			return true, name .. " (already held)"
+		local okBest, gun = pcall(GunShop.best, LocalPlayer)
+		if okBest and type(gun) == "table" and gun.Name then
+			name = tostring(gun.Name)
 		end
-	end
-
-	local owned = ownedMap()
-	if not owned then
-		return false, "owned gun list unavailable"
-	end
-	local best
-	for _, gun in ipairs(gunList()) do
-		if owned[gun.Id] and (not best or (gun.Order or 0) > (best.Order or 0)) then
-			best = gun
-		end
-	end
-	if not best then
-		return false, "no gun owned"
-	end
-	local name = tostring(best.Name or best.Id)
-	if equippedGunId() ~= best.Id then
-		pcall(function()
-			GunShopEquip:FireServer(best.Id)
-		end)
 	end
 	stats.lastEquip = name
 	return true, name
 end
 
--- Sells everything the server will take. RemoteFunction returns the result;
--- RemoteEvent gets a plain call with no arguments.
+-- Sells every animal the server will take.
 local function sellNow()
-	if not sellRemote then
-		return false, "no sell remote found"
+	if not EggAction then
+		return false, "EggAction remote missing"
 	end
-	local ok, result = pcall(function()
-		if sellRemote:IsA("RemoteFunction") then
-			return sellRemote:InvokeServer()
-		end
-		sellRemote:FireServer()
-		return true
+	local ok, err = pcall(function()
+		EggAction:FireServer("SellAll")
 	end)
 	if not ok then
-		return false, "sell call failed"
+		return false, "sell call failed: " .. tostring(err)
 	end
 	stats.sells = stats.sells + 1
-	if result == true then
-		return true, "sent"
-	end
-	return true, tostring(result)
+	return true, "SellAll sent"
 end
 
 local function listRemotes()
@@ -1005,8 +908,10 @@ textBox(invTab, "Build " .. BUILD, CHANGES)
 
 invTab:CreateSection("Sell")
 
-if sellRemote then
-	textBox(invTab, "Sell remote", "Using " .. sellRemote.Name .. ". Sell now calls it once. Auto Sell calls it on the timer below.")
+if EggAction then
+	textBox(invTab, "Sell remote", "EggAction:FireServer(\"SellAll\"). Sell now calls it once. Auto Sell calls it on the timer below.")
+else
+	textBox(invTab, "Sell remote", "EggAction remote is missing. Sell and equip will not work. Send me the List remotes output.")
 end
 
 invTab:CreateToggle({
@@ -1015,8 +920,8 @@ invTab:CreateToggle({
 	Flag = "AutoSell",
 	Callback = function(value)
 		cfg.autoSell = value
-		if value and not sellRemote then
-			notify("Auto Sell", "no sell remote found - open Session, press List remotes")
+		if value and not EggAction then
+			notify("Auto Sell", "EggAction remote missing - sell will not work")
 		end
 	end,
 })
