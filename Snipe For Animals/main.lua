@@ -11,6 +11,7 @@
 	Biome:   Shared.Eggs.stageOf(name) -> "Farm", "Forest", "Ocean", ...
 	"Rarest" = the top tier that actually exists in that animal's own biome.
 	"Commons" = the bottom tier of that same biome.
+	Biome:   only animals in the best biome that is in reach are shot.
 
 	Unload button removes the UI and stops every loop.
 
@@ -33,8 +34,8 @@ local LocalPlayer = Players.LocalPlayer
 -- The loading screen shows these, so a re-run proves the new file loaded.
 ---------------------------------------------------------------------------
 
-local BUILD = "2026-12-14b"
-local CHANGES = "Auto Equip Best Pet is a clear toggle in Inventory - it sends EggAction EquipBest, the same call the Pets menu uses - Auto Sell sends EggAction SellAll - game replies print in the console"
+local BUILD = "2026-12-14c"
+local CHANGES = "Auto Shoot now shoots only in the best biome you can reach - Autosell + Auto Equip Best Pet stay in Inventory - game replies print in the console"
 
 -- Re-execution guard: one window per session.
 local shared = getgenv and getgenv() or _G
@@ -177,6 +178,23 @@ do
 	end
 end
 
+-- Biome order from the game's own stage list: Farm first, later biomes after.
+-- A higher number is a better biome, so the shooter can stay in the best one.
+local stageOrder = {}
+
+do
+	if AnimalIndex and AnimalIndex.stages then
+		local ok, stages = pcall(AnimalIndex.stages)
+		if ok and type(stages) == "table" then
+			for index, entry in ipairs(stages) do
+				if type(entry) == "table" and type(entry.Name) == "string" then
+					stageOrder[entry.Name] = tonumber(entry.Order) or index
+				end
+			end
+		end
+	end
+end
+
 -- True when this animal is the last tier of its own biome.
 local function isBiomeRarest(name)
 	local stage = stageOf(name)
@@ -228,6 +246,7 @@ local stats = {
 	lastTarget = "-",
 	lastReason = "-",
 	lastEquip = "-",
+	biome = "-",
 }
 
 local dead = false
@@ -401,9 +420,10 @@ end
 -- target pick
 ---------------------------------------------------------------------------
 
--- mode "Rarest": only biome-top-tier animals. Falls back to the highest
--- rank on screen when no top-tier animal is spawned.
--- mode "Commons": only biome-bottom-tier animals. Falls back to the lowest.
+-- The rule: shoot only in the best biome that is in reach. The biome list comes
+-- from the game, so a later stage is a better biome. Inside that biome,
+-- "Rarest" takes the top tier and "Commons" the bottom tier, with the same
+-- fallback when neither is on screen.
 local function pickTarget()
 	local view = Workspace:FindFirstChild("HerdView")
 	if not view then
@@ -417,8 +437,7 @@ local function pickTarget()
 	local camera = Workspace.CurrentCamera
 	local origin = camera and camera.CFrame.Position or Vector3.zero
 
-	local strict = {}
-	local fallback = nil
+	local reachable = {}
 	local blocked = 0
 
 	for _, model in ipairs(models) do
@@ -428,43 +447,72 @@ local function pickTarget()
 				blocked = blocked + 1
 			else
 				local name = model.Name
-				local distance = (position - origin).Magnitude
-				local candidate = {
+				local stage = stageOf(name)
+				reachable[#reachable + 1] = {
 					model = model,
 					pos = position,
 					name = name,
 					tier = tierOf(name),
 					rank = rankOf(name),
-					dist = distance,
+					stage = stage,
+					stageRank = stageOrder[stage] or 0,
+					dist = (position - origin).Magnitude,
 				}
-				local wanted
-				if cfg.mode == "Commons" then
-					wanted = isBiomeCommon(name)
-				else
-					wanted = isBiomeRarest(name)
-				end
-				if wanted then
-					strict[#strict + 1] = candidate
-				end
-				local better
-				if cfg.mode == "Commons" then
-					better = not fallback or candidate.rank < fallback.rank
-				else
-					better = not fallback or candidate.rank > fallback.rank
-				end
-				if better then
-					fallback = candidate
-				end
+			end
+		end
+	end
+
+	if #reachable == 0 then
+		return nil, ("all %d animals out of reach (edge %s)"):format(
+			blocked,
+			tostring(reachEdgeZ())
+		)
+	end
+
+	-- Pick the best biome first. One animal in a better biome beats many
+	-- animals in a lower one.
+	local best = reachable[1]
+	for index = 2, #reachable do
+		local candidate = reachable[index]
+		if candidate.stageRank > best.stageRank then
+			best = candidate
+		end
+	end
+
+	local biome = best.stage
+	if stats.biome ~= biome then
+		stats.biome = biome
+		print("[Snipe] best reachable biome: " .. tostring(biome))
+	end
+
+	local strict = {}
+	local fallback = nil
+	for _, candidate in ipairs(reachable) do
+		if candidate.stage == biome then
+			local wanted
+			if cfg.mode == "Commons" then
+				wanted = isBiomeCommon(candidate.name)
+			else
+				wanted = isBiomeRarest(candidate.name)
+			end
+			if wanted then
+				strict[#strict + 1] = candidate
+			end
+			local better
+			if cfg.mode == "Commons" then
+				better = not fallback or candidate.rank < fallback.rank
+			else
+				better = not fallback or candidate.rank > fallback.rank
+			end
+			if better then
+				fallback = candidate
 			end
 		end
 	end
 
 	local pool = #strict > 0 and strict or (fallback and { fallback } or {})
 	if #pool == 0 then
-		return nil, ("all %d animals out of reach (edge %s)"):format(
-			blocked,
-			tostring(reachEdgeZ())
-		)
+		return nil, ("no animals in the best reachable biome (%s)"):format(tostring(biome))
 	end
 
 	-- Same tier: the farther animal is worth more cash (StageCash ladder).
@@ -613,10 +661,11 @@ local function statusText()
 			rares = rares + 1
 		end
 	end
-	return ("herd %d | rarest here %d | reachZ %s | auto %s %.2fs | shots %d | caught %d | refused %d | last %s"):format(
+	return ("herd %d | rarest here %d | reachZ %s | biome %s | auto %s %.2fs | shots %d | caught %d | refused %d | last %s"):format(
 		#models,
 		rares,
 		edge and tostring(math.floor(edge)) or "?",
+		tostring(stats.biome),
 		cfg.autoShoot and "ON" or "off",
 		tonumber(cfg.delay) or 0,
 		stats.shots,
@@ -792,7 +841,7 @@ shootTab:CreateDropdown({
 	end,
 })
 
-textBox(shootTab, "Target rule", "Rarest = the last tier of the animal's own biome. Commons = the first tier. Falls back to the highest or lowest rank on screen.")
+textBox(shootTab, "Target rule", "Shoots only in the best biome that is in reach. Rarest = the last tier of that biome. Commons = the first tier. Falls back to the highest or lowest rank inside that biome.")
 
 shootTab:CreateSlider({
 	Name = "Fire delay",
