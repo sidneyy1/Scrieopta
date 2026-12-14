@@ -25,6 +25,14 @@ local Workspace = game:GetService("Workspace")
 
 local LocalPlayer = Players.LocalPlayer
 
+---------------------------------------------------------------------------
+-- build tag and recent changes
+-- The loading screen shows these, so a re-run proves the new file loaded.
+---------------------------------------------------------------------------
+
+local BUILD = "2026-12-14"
+local CHANGES = "Unload at top of Session - Inventory tab: Auto Equip Best + Auto Sell - auto shoot logs each shot"
+
 -- Re-execution guard: one window per session.
 local shared = getgenv and getgenv() or _G
 if shared.SnipeForAnimalsMain then
@@ -789,9 +797,9 @@ end
 local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
 
 local Window = Rayfield:CreateWindow({
-	Name = "Snipe For Animals",
-	LoadingTitle = "Snipe For Animals",
-	LoadingSubtitle = "auto shoot + rare watch",
+	Name = "Snipe For Animals " .. BUILD,
+	LoadingTitle = "Snipe For Animals " .. BUILD,
+	LoadingSubtitle = CHANGES,
 	ConfigurationSaving = {
 		Enabled = true,
 		FolderName = "SnipeForAnimals",
@@ -991,6 +999,10 @@ invTab:CreateButton({
 	end,
 })
 
+invTab:CreateSection("This build")
+
+textBox(invTab, "Build " .. BUILD, CHANGES)
+
 invTab:CreateSection("Sell")
 
 if sellRemote then
@@ -1152,4 +1164,5 @@ end
 
 shared.SnipeForAnimalsMain = { destroy = destroy }
 
+print("[Snipe] build " .. BUILD .. " | " .. CHANGES)
 print("[Snipe] loaded | herd " .. #herdModels() .. " | line " .. tostring(onLine()))
