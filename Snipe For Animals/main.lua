@@ -20,6 +20,13 @@
 		EggAction:FireServer("SellAll")
 	"EquipBest" is the same call the game's own EQUIP BEST button sends
 	(Pets menu -> Inventory.send("EquipBest")). It equips the best pets.
+
+	Training tab: Auto 2x. While the player is in training
+	(Player attribute "AfkTraining" == true) it fires
+		AfkBoost:FireServer()
+	The game's own x2 tap button sends the same empty call. The game keeps
+	a tap cooldown in PlayerGui.Private attribute "AfkTapAt", so the boost
+	fires when that time has passed and the boost is about to run out.
 ]]
 
 local Players = game:GetService("Players")
@@ -34,8 +41,8 @@ local LocalPlayer = Players.LocalPlayer
 -- The loading screen shows these, so a re-run proves the new file loaded.
 ---------------------------------------------------------------------------
 
-local BUILD = "2026-12-14c"
-local CHANGES = "Auto Shoot now shoots only in the best biome you can reach - Autosell + Auto Equip Best Pet stay in Inventory - game replies print in the console"
+local BUILD = "2026-12-14d"
+local CHANGES = "New Training tab: Auto 2x fires Remotes.AfkBoost while you are in training - Auto Shoot still shoots only in the best biome you can reach"
 
 -- Re-execution guard: one window per session.
 local shared = getgenv and getgenv() or _G
@@ -74,6 +81,7 @@ local Creatures = tryRequire(Shared, "Creatures")
 local Herd = tryRequire(Shared, "Herd")
 local ScopeReach = tryRequire(Shared, "ScopeReach")
 local AnimalIndex = tryRequire(Shared, "AnimalIndex")
+local Clock = tryRequire(Shared, "Clock")
 
 local ShotFx = Remotes:FindFirstChild("ShotFx")
 local ShotTarget = Remotes:FindFirstChild("ShotTarget")
@@ -82,9 +90,17 @@ local ScopeUse = Remotes:FindFirstChild("ScopeUse")
 local HerdRefused = Remotes:FindFirstChild("HerdRefused")
 local CatchAnnounce = Remotes:FindFirstChild("CatchAnnounce")
 
+local AfkBoost = Remotes:FindFirstChild("AfkBoost")
+
 local canFire = ShotFx ~= nil and ShotTarget ~= nil and HerdShoot ~= nil
 if not canFire then
 	warn("[Snipe] shot remotes missing (ShotFx / ShotTarget / HerdShoot)")
+end
+
+if AfkBoost then
+	print("[Snipe] AfkBoost found - auto 2x is ready")
+else
+	warn("[Snipe] AfkBoost remote missing - auto 2x will not work")
 end
 
 local baseDelay = (Herd and Herd.ShotCooldown or 0.3) + 0.05
@@ -235,6 +251,7 @@ local cfg = {
 	autoEquip = false,
 	autoSell = false,
 	sellDelay = 30,
+	autoBoost = false,
 }
 
 local stats = {
@@ -243,6 +260,8 @@ local stats = {
 	refused = 0,
 	rareSeen = 0,
 	sells = 0,
+	boosts = 0,
+	lastBoost = "-",
 	lastTarget = "-",
 	lastReason = "-",
 	lastEquip = "-",
@@ -271,6 +290,7 @@ local lastStatus = 0
 local lastLine = 0
 local lastEquip = 0
 local lastSell = 0
+local lastBoost = 0
 local lastSay = 0
 
 ---------------------------------------------------------------------------
@@ -648,6 +668,14 @@ if CatchAnnounce then
 	end))
 end
 
+-- Entering training should boost at once, not after the next full wait.
+track(LocalPlayer:GetAttributeChangedSignal("AfkTraining"):Connect(function()
+	lastBoost = 0
+	if cfg.autoBoost then
+		print("[Snipe] training " .. (inTraining() and "started" or "ended"))
+	end
+end))
+
 ---------------------------------------------------------------------------
 -- status text
 ---------------------------------------------------------------------------
@@ -753,6 +781,88 @@ local function listRemotes()
 end
 
 ---------------------------------------------------------------------------
+-- training: auto 2x
+---------------------------------------------------------------------------
+
+-- The game's AfkStation script reads the boost tap cooldown from
+-- PlayerGui.Private attribute "AfkTapAt" and the active boost from the player
+-- attribute "AfkBoostUntil". We read the same two values, so we never send a
+-- tap the server will throw away.
+
+local function serverNow()
+	if Clock and Clock.now then
+		local ok, value = pcall(Clock.now)
+		if ok and type(value) == "number" then
+			return value
+		end
+	end
+	return workspace:GetServerTimeNow()
+end
+
+local function privateHolder()
+	local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+	return playerGui and playerGui:FindFirstChild("Private")
+end
+
+local function inTraining()
+	return LocalPlayer:GetAttribute("AfkTraining") == true
+end
+
+-- Seconds of x2 boost left. 0 means no boost is running.
+local function boostLeft()
+	local untilAt = LocalPlayer:GetAttribute("AfkBoostUntil")
+	if type(untilAt) ~= "number" then
+		return 0
+	end
+	return math.max(0, untilAt - serverNow())
+end
+
+-- True when the game will accept a new tap.
+local function tapReady()
+	local holder = privateHolder()
+	local at = holder and holder:GetAttribute("AfkTapAt")
+	if type(at) ~= "number" then
+		return true
+	end
+	return at <= serverNow()
+end
+
+local function trainingText()
+	local where = inTraining() and "in training" or "not in training"
+	local auto = cfg.autoBoost and "auto 2x ON" or "auto 2x off"
+	return ("%s | %s | 2x left %.1fs | boosts sent %d | last %s"):format(
+		where,
+		auto,
+		boostLeft(),
+		stats.boosts,
+		tostring(stats.lastBoost)
+	)
+end
+
+-- Fires AfkBoost:FireServer(). The game's own tap button sends this empty call.
+-- force = the button was pressed, so send it even if the cooldown says no.
+local function boostNow(force)
+	if not AfkBoost then
+		return false, "AfkBoost remote missing"
+	end
+	if not inTraining() then
+		return false, "not in training"
+	end
+	if not force and not tapReady() then
+		return false, "waiting for the game tap cooldown"
+	end
+	local ok, err = pcall(function()
+		AfkBoost:FireServer()
+	end)
+	if not ok then
+		return false, "boost call failed: " .. tostring(err)
+	end
+	stats.boosts = stats.boosts + 1
+	stats.lastBoost = os.date("%H:%M:%S")
+	return true, "2x sent"
+end
+
+---------------------------------------------------------------------------
 -- Rayfield UI
 ---------------------------------------------------------------------------
 
@@ -784,6 +894,7 @@ end
 local shootTab = Window:CreateTab("Auto Shoot", 4483362458)
 local watchTab = Window:CreateTab("Rare Watch", 4483362458)
 local invTab = Window:CreateTab("Inventory", 4483362458)
+local trainTab = Window:CreateTab("Training", 4483362458)
 local sessionTab = Window:CreateTab("Session", 4483362458)
 
 -- Paragraph boxes are not in every Rayfield build. Try a paragraph first,
@@ -1008,12 +1119,46 @@ invTab:CreateButton({
 	end,
 })
 
+trainTab:CreateSection("Auto 2x in training")
+
+trainTab:CreateToggle({
+	Name = "Auto 2x while in training",
+	CurrentValue = false,
+	Flag = "AutoBoost",
+	Callback = function(value)
+		cfg.autoBoost = value
+		lastBoost = 0
+		if value and not AfkBoost then
+			notify("Auto 2x", "AfkBoost remote missing - boost will not work")
+		elseif value then
+			notify("Auto 2x", inTraining() and "on - boosting now" or "on - starts when you train")
+		else
+			notify("Auto 2x", "off")
+		end
+	end,
+})
+
+trainTab:CreateButton({
+	Name = "Boost 2x now",
+	Callback = function()
+		local ok, result = boostNow(true)
+		notify("2x boost", tostring(result))
+	end,
+})
+
+local trainStatus = textBox(trainTab, "Training status", trainingText())
+
+textBox(trainTab, "How it works", "The game gives x2 training points for a short time when you tap the x2 button. This sends the same call while you sit in training, so the 2x stays on. It does nothing outside training.")
+
 sessionTab:CreateSection("Session")
 
 local statusParagraph = textBox(sessionTab, "Status", statusText())
 refreshStatus = function()
 	pcall(function()
 		statusParagraph:Set({ Title = "Status", Content = statusText() })
+	end)
+	pcall(function()
+		trainStatus:Set({ Title = "Training status", Content = trainingText() })
 	end)
 end
 
@@ -1092,6 +1237,20 @@ track(RunService.Heartbeat:Connect(function()
 		pcall(sellNow)
 	end
 
+	-- Auto 2x: only inside training, and only when the game's tap gate is open.
+	-- The check is cheap, so it runs twice a second.
+	if cfg.autoBoost and now - lastBoost >= 0.5 then
+		lastBoost = now
+		if inTraining() and tapReady() and boostLeft() < 1 then
+			local ok, err = boostNow(true)
+			if ok then
+				print("[Snipe] auto 2x sent (training)")
+			else
+				print("[Snipe] auto 2x failed: " .. tostring(err))
+			end
+		end
+	end
+
 	if now - lastStatus >= 1 then
 		lastStatus = now
 		refreshStatus()
@@ -1111,6 +1270,7 @@ local function destroy()
 	cfg.autoShoot = false
 	cfg.autoEquip = false
 	cfg.autoSell = false
+	cfg.autoBoost = false
 
 	for _, connection in ipairs(conns) do
 		pcall(function()
