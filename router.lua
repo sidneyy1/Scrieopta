@@ -9,6 +9,7 @@ local BASE = "https://raw.githubusercontent.com/sidneyy1/Scrieopta/main/"
 
 -- One entry per game. PlaceId is the main key (it never changes for a game);
 -- UniverseId + name are fallbacks in case a game is re-uploaded under a new PlaceId.
+-- DEFAULT is what runs when no game above matches. Set to nil to turn it off.
 local GAMES = {
 	[3823781113] = { -- Saber Simulator (HD Games) - UniverseId 1312971993
 		name = "Saber Simulator",
@@ -43,7 +44,7 @@ local GAMES = {
 	[134649509355224] = { -- Snipe For Animals (Marde Studios) - UniverseId 10776692342
 		name = "Snipe For Animals",
 		universeId = 10776692342,
-		file = "Snipe For Animals/snipe_auto.lua",
+		file = "Snipe For Animals/main.lua",
 	},
 	-- Example for the next game:
 	-- [1234567890] = {
@@ -51,6 +52,12 @@ local GAMES = {
 	-- 	universeId = 123456789,
 	-- 	file = "Some Other Game/script.lua",
 	-- },
+}
+
+-- Default script: runs when PlaceId, UniverseId and name all miss.
+local DEFAULT = {
+	name = "Snipe For Animals (default)",
+	file = "Snipe For Animals/main.lua",
 }
 
 local function loadGame(entry)
@@ -109,6 +116,13 @@ if gameName then
 			return
 		end
 	end
+end
+
+-- 4. Default script (no game matched)
+if DEFAULT then
+	print("[Router] No match for PlaceId " .. tostring(placeId) .. " - running the default script")
+	loadGame(DEFAULT)
+	return
 end
 
 warn("[Router] No script for this game (PlaceId " .. tostring(placeId) .. ", name: " .. tostring(gameName) .. ")")

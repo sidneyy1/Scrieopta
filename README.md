@@ -10,7 +10,7 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/Rigu3l/Scrieopta/main
 
 ### Snipe For Animals
 
-See [`Snipe For Animals/`](Snipe%20For%20Animals/) — auto snipe / auto catch (farthest, nearest or random target, reach-locked), stand-on-line, lucky snipe, auto buy + equip gun, free chest, farm upgrade, AFK boost.
+See [`Snipe For Animals/`](Snipe%20For%20Animals/) — auto snipe / auto catch, rarest-first targeting (game tier table: Common → Uncommon → Rare → Epic → Legendary → Mythic → Humanoid → Secret → Ancient → Divine → Ethereal → Cosmic → Eternal → Infinite → Mystery → Scaled → Event), reach-locked, line lock, zoom handshake, on-screen log, unload button, lucky snipe, auto buy + equip gun, free chest, farm upgrade, AFK boost.
 
 Direct loadstring (no router):
 

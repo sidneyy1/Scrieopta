@@ -86,7 +86,7 @@ local GunShopEquip = R.GunShopEquip
 local LuckySnipeSwitch = R.LuckySnipeSwitch
 
 local Shared = ReplicatedStorage:WaitForChild("Shared", 30)
-local ScopeReach, GunShop, Herd, GunVisuals
+local ScopeReach, GunShop, Herd, GunVisuals, Eggs, Creatures
 
 local function tryRequire(parent, child)
 	if not parent then
@@ -108,13 +108,15 @@ ScopeReach = tryRequire(Shared, "ScopeReach")
 GunShop = tryRequire(Shared, "GunShop")
 Herd = tryRequire(Shared, "Herd")
 GunVisuals = tryRequire(Shared, "GunVisuals")
+Eggs = tryRequire(Shared, "Eggs")
+Creatures = tryRequire(Shared, "Creatures")
 
 local baseDelay = (Herd and Herd.ShotCooldown or 0.3) + 0.05
 
 local cfg = {
 	autoSnipe = false,
 	delay = baseDelay,
-	mode = "Farthest",
+	mode = "Rarest",
 	onlyInReach = true,
 	lineLock = true,
 	zoomHandshake = true,
@@ -134,6 +136,22 @@ local stats = {
 	lastReason = "-",
 	lastTarget = "-",
 }
+
+---------------------------------------------------------------------------
+-- teardown plumbing
+---------------------------------------------------------------------------
+
+local dead = false
+local unloaded = false
+local conns = {}
+local logGui, fallbackGui, RayfieldRef, WindowRef
+
+local function track(connection)
+	if connection then
+		conns[#conns + 1] = connection
+	end
+	return connection
+end
 
 ---------------------------------------------------------------------------
 -- on-screen log (always on, small, bottom-left)
@@ -176,6 +194,7 @@ local okGui = pcall(function()
 	gui.ResetOnSpawn = false
 	gui.DisplayOrder = 900
 	gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+	logGui = gui
 
 	local frame = Instance.new("Frame")
 	frame.Size = UDim2.fromOffset(360, 118)
@@ -353,6 +372,61 @@ local function herdModels()
 	return out
 end
 
+-- Rarity comes straight from the game's own tables:
+--   Eggs.tierOf(name) -> tier string      (Shared.Eggs, line 301)
+--   Eggs.TierRank[tier] -> 1..17          (Shared.Eggs, line 38)
+-- Creatures.index() is the fallback map name -> { tier, stage }.
+local creatureTier
+local function creatureTierMap()
+	if creatureTier then
+		return creatureTier
+	end
+	local map = {}
+	if Creatures and Creatures.index then
+		local ok, list = pcall(Creatures.index)
+		if ok and type(list) == "table" then
+			for _, entry in ipairs(list) do
+				if type(entry) == "table" and entry.name then
+					map[entry.name] = entry.tier
+				end
+			end
+		end
+	end
+	creatureTier = map
+	return map
+end
+
+local tierCache = {}
+
+local function rarityOf(model)
+	local name = model.Name
+	local cached = tierCache[name]
+	if cached then
+		return cached.rank, cached.tier
+	end
+
+	local tier
+	if Eggs and Eggs.tierOf then
+		local ok, t = pcall(Eggs.tierOf, name)
+		if ok and type(t) == "string" then
+			tier = t
+		end
+	end
+	if not tier then
+		tier = creatureTierMap()[name]
+	end
+	if not tier then
+		tier = "Common"
+	end
+
+	local rank = 0
+	if Eggs and Eggs.TierRank then
+		rank = Eggs.TierRank[tier] or 0
+	end
+	tierCache[name] = { rank = rank, tier = tier }
+	return rank, tier
+end
+
 -- Returns target, reason. Reason is set when nothing was picked, so the
 -- caller can print something useful instead of failing silently.
 local function pickTarget()
@@ -368,7 +442,7 @@ local function pickTarget()
 	local cam = Workspace.CurrentCamera
 	local origin = cam and cam.CFrame.Position or Vector3.zero
 
-	local chosen, chosenDist
+	local chosen, chosenDist, chosenRank
 	local blockedByReach = 0
 	for _, m in ipairs(models) do
 		local pos = aimPoint(m)
@@ -378,7 +452,16 @@ local function pickTarget()
 			else
 				local dist = (pos - origin).Magnitude
 				local better
-				if cfg.mode == "Nearest" then
+				if cfg.mode == "Rarest" then
+					local rank = rarityOf(m)
+					better = not chosen
+						or rank > chosenRank
+						-- same tier: farther one pays more
+						or (rank == chosenRank and dist > (chosenDist or 0))
+					if better then
+						chosenRank = rank
+					end
+				elseif cfg.mode == "Nearest" then
 					better = not chosenDist or dist < chosenDist
 				elseif cfg.mode == "Random" then
 					better = math.random() < 0.5
@@ -387,7 +470,11 @@ local function pickTarget()
 				end
 				if better then
 					chosen = { model = m, pos = pos, dist = dist }
+					if cfg.mode ~= "Rarest" then
+						chosenRank = rarityOf(m)
+					end
 					chosenDist = dist
+					chosen.tier = select(2, rarityOf(m))
 				end
 			end
 		end
@@ -433,7 +520,7 @@ local function shoot(t)
 	HerdShoot:FireServer(herdId, cfg.lucky)
 
 	stats.shots = stats.shots + 1
-	stats.lastTarget = t.model.Name
+	stats.lastTarget = ("%s [%s]"):format(t.model.Name, tostring(t.tier or "?"))
 	pending = { herdId = herdId, at = os.clock() }
 	return true
 end
@@ -540,7 +627,7 @@ end
 ---------------------------------------------------------------------------
 
 if HerdRefused then
-	HerdRefused.OnClientEvent:Connect(function(herdId, reason)
+	track(HerdRefused.OnClientEvent:Connect(function(herdId, reason)
 		stats.refused = stats.refused + 1
 		stats.lastReason = tostring(reason)
 		local mine = pending and pending.herdId == herdId
@@ -548,15 +635,68 @@ if HerdRefused then
 			pending = nil
 		end
 		log("REFUSED %s%s", tostring(reason), mine and " (this shot)" or "")
-	end)
+	end))
 end
 
 if CatchAnnounce then
-	CatchAnnounce.OnClientEvent:Connect(function(...)
+	track(CatchAnnounce.OnClientEvent:Connect(function(...)
 		stats.caught = stats.caught + 1
 		pending = nil
 		log("CAUGHT (%d total)", stats.caught)
+	end))
+end
+
+---------------------------------------------------------------------------
+-- unload
+---------------------------------------------------------------------------
+
+local function unload()
+	if unloaded then
+		return
+	end
+	unloaded = true
+	dead = true
+
+	cfg.autoSnipe = false
+	cfg.freeChest = false
+	cfg.farmUpgrade = false
+	cfg.afkBoost = false
+	cfg.autoBuyGun = false
+	cfg.autoEquip = false
+
+	for _, connection in ipairs(conns) do
+		pcall(function()
+			connection:Disconnect()
+		end)
+	end
+	table.clear(conns)
+
+	pcall(function()
+		if RayfieldRef then
+			RayfieldRef:Destroy()
+		end
 	end)
+	pcall(function()
+		if WindowRef then
+			WindowRef:Destroy()
+		end
+	end)
+	pcall(function()
+		if logGui then
+			logGui:Destroy()
+		end
+	end)
+	pcall(function()
+		if fallbackGui then
+			fallbackGui:Destroy()
+		end
+	end)
+
+	logLabel = nil
+	pending = nil
+	logLines = {}
+
+	print("[Snipe] unloaded")
 end
 
 ---------------------------------------------------------------------------
@@ -568,8 +708,8 @@ local function statusLine()
 	local edge = reachEdgeZ()
 	local herd = #herdModels()
 	local edgeText = edge and ("reachZ " .. tostring(math.floor(edge))) or "reachZ ?"
-	return ("%s | herd %d | shots %d | caught %d | refused %d (%s)")
-		:format(edgeText, herd, stats.shots, stats.caught, stats.refused, stats.lastReason)
+	return ("%s | herd %d | shots %d | caught %d | refused %d (%s) | last %s")
+		:format(edgeText, herd, stats.shots, stats.caught, stats.refused, stats.lastReason, stats.lastTarget)
 end
 
 local okUi, Rayfield = pcall(function()
@@ -577,6 +717,7 @@ local okUi, Rayfield = pcall(function()
 end)
 
 if okUi and Rayfield then
+	RayfieldRef = Rayfield
 	local Window = Rayfield:CreateWindow({
 		Name = "Snipe For Animals",
 		LoadingTitle = "Snipe For Animals",
@@ -588,6 +729,7 @@ if okUi and Rayfield then
 		},
 		KeySystem = false,
 	})
+	WindowRef = Window
 
 	local main = Window:CreateTab("Main", 4483362458)
 	local extras = Window:CreateTab("Extras", 4483362458)
@@ -619,7 +761,7 @@ if okUi and Rayfield then
 
 	main:CreateDropdown({
 		Name = "Target Mode",
-		Options = { "Farthest", "Nearest", "Random" },
+		Options = { "Rarest", "Farthest", "Nearest", "Random" },
 		CurrentOption = { cfg.mode },
 		Flag = "Mode",
 		Callback = function(option)
@@ -679,7 +821,7 @@ if okUi and Rayfield then
 			end
 			local ok, err = shoot(t)
 			if ok then
-				log("test: fired at %s, %.0f studs, z %.1f", t.model.Name, t.dist, t.pos.Z)
+				log("test: fired %s [%s], %.0f studs, z %.1f", t.model.Name, tostring(t.tier), t.dist, t.pos.Z)
 			else
 				log("test: %s", tostring(err))
 			end
@@ -703,6 +845,13 @@ if okUi and Rayfield then
 				tostring(onLine()),
 				tostring(pending ~= nil)
 			)
+		end,
+	})
+
+	main:CreateButton({
+		Name = "Unload Script",
+		Callback = function()
+			unload()
 		end,
 	})
 
@@ -785,9 +934,10 @@ else
 	gui.ResetOnSpawn = false
 	gui.DisplayOrder = 950
 	gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+	fallbackGui = gui
 
 	local frame = Instance.new("Frame")
-	frame.Size = UDim2.fromOffset(260, 250)
+	frame.Size = UDim2.fromOffset(260, 290)
 	frame.Position = UDim2.fromOffset(24, 180)
 	frame.BackgroundColor3 = Color3.fromRGB(22, 22, 26)
 	frame.BorderSizePixel = 0
@@ -876,6 +1026,9 @@ else
 			FreeChestClaim:FireServer()
 		end
 	end)
+	button("Unload", 8, 236, function()
+		unload()
+	end)
 
 	uiStatus = function()
 		statusLabel.Text = statusLine()
@@ -897,7 +1050,10 @@ local lastStatus = 0
 local lastEmptyLog = 0
 local lastOffLine = 0
 
-RunService.Heartbeat:Connect(function()
+track(RunService.Heartbeat:Connect(function()
+	if dead then
+		return
+	end
 	local now = os.clock()
 
 	if cfg.lineLock and now - lastLine >= 3 then
@@ -962,7 +1118,7 @@ RunService.Heartbeat:Connect(function()
 		lastStatus = now
 		uiStatus()
 	end
-end)
+end))
 
 ---------------------------------------------------------------------------
 -- boot report
