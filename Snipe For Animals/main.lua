@@ -13,6 +13,9 @@
 	"Commons" = the bottom tier of that same biome.
 
 	Unload button removes the UI and stops every loop.
+
+	Inventory tab: Auto Equip Best (GunShopEquip + GunShop.best) and Auto Sell
+	(finds the sell remote by name and prints which one it uses).
 ]]
 
 local Players = game:GetService("Players")
@@ -59,11 +62,13 @@ local Creatures = tryRequire(Shared, "Creatures")
 local Herd = tryRequire(Shared, "Herd")
 local ScopeReach = tryRequire(Shared, "ScopeReach")
 local AnimalIndex = tryRequire(Shared, "AnimalIndex")
+local GunShop = tryRequire(Shared, "GunShop")
 
 local ShotFx = Remotes:FindFirstChild("ShotFx")
 local ShotTarget = Remotes:FindFirstChild("ShotTarget")
 local HerdShoot = Remotes:FindFirstChild("HerdShoot")
 local ScopeUse = Remotes:FindFirstChild("ScopeUse")
+local GunShopEquip = Remotes:FindFirstChild("GunShopEquip")
 local HerdRefused = Remotes:FindFirstChild("HerdRefused")
 local CatchAnnounce = Remotes:FindFirstChild("CatchAnnounce")
 
@@ -200,6 +205,9 @@ local cfg = {
 	zoomHandshake = true,
 	lucky = false,
 	delay = baseDelay,
+	autoEquip = false,
+	autoSell = false,
+	sellDelay = 30,
 }
 
 local stats = {
@@ -207,8 +215,10 @@ local stats = {
 	caught = 0,
 	refused = 0,
 	rareSeen = 0,
+	sells = 0,
 	lastTarget = "-",
 	lastReason = "-",
+	lastEquip = "-",
 }
 
 local dead = false
@@ -596,6 +606,171 @@ local function statusText()
 end
 
 ---------------------------------------------------------------------------
+-- inventory: equip best gun + sell
+---------------------------------------------------------------------------
+
+-- Remote names change between updates, so the sell remote is found by name
+-- instead of being hard-coded. The exact name is printed at load, and the
+-- Session tab has a button that lists every remote.
+local function remotesMatching(word)
+	local out = {}
+	local lowerWord = string.lower(word)
+	for _, inst in ipairs(Remotes:GetChildren()) do
+		local isRemote = inst:IsA("RemoteEvent") or inst:IsA("RemoteFunction")
+		if isRemote and string.find(string.lower(inst.Name), lowerWord, 1, true) then
+			out[#out + 1] = inst
+		end
+	end
+	table.sort(out, function(a, b)
+		return #a.Name < #b.Name
+	end)
+	return out
+end
+
+local function pickRemote(list, preferred)
+	local byName = {}
+	for _, inst in ipairs(list) do
+		byName[inst.Name] = inst
+	end
+	for _, name in ipairs(preferred) do
+		if byName[name] then
+			return byName[name]
+		end
+	end
+	return list[1]
+end
+
+local SELL_NAMES = {
+	"SellAll", "SellAnimals", "AnimalSell", "SellAllAnimals",
+	"SellCatch", "SellInventory", "Sell",
+}
+
+local sellRemote = pickRemote(remotesMatching("sell"), SELL_NAMES)
+
+if sellRemote then
+	print("[Snipe] sell remote: " .. sellRemote.Name .. " (" .. sellRemote.ClassName .. ")")
+else
+	warn("[Snipe] no sell remote found - open Session and press List remotes")
+end
+
+if not GunShopEquip then
+	warn("[Snipe] GunShopEquip remote missing - equip best will not work")
+end
+
+local function gunList()
+	if not GunShop or not GunShop.ById then
+		return {}
+	end
+	local list = {}
+	for _, gun in pairs(GunShop.ById) do
+		if type(gun) == "table" and gun.Id then
+			list[#list + 1] = gun
+		end
+	end
+	table.sort(list, function(a, b)
+		return (a.Order or 0) < (b.Order or 0)
+	end)
+	return list
+end
+
+local function ownedMap()
+	if not GunShop or not GunShop.owned then
+		return nil
+	end
+	local ok, owned = pcall(GunShop.owned, LocalPlayer)
+	if ok and type(owned) == "table" then
+		return owned
+	end
+	return nil
+end
+
+local function equippedGunId()
+	return LocalPlayer:GetAttribute("GunId")
+end
+
+-- Equips the strongest gun you own. GunShop.best() is the game's own pick;
+-- the Order walk is the fallback when that function is missing.
+local function equipBest()
+	if not GunShopEquip then
+		return false, "GunShopEquip remote missing"
+	end
+
+	if GunShop and GunShop.best then
+		local ok, gun = pcall(GunShop.best, LocalPlayer)
+		if ok and type(gun) == "table" and gun.Id then
+			local name = tostring(gun.Name or gun.Id)
+			if equippedGunId() ~= gun.Id then
+				pcall(function()
+					GunShopEquip:FireServer(gun.Id)
+				end)
+				stats.lastEquip = name
+				return true, name
+			end
+			stats.lastEquip = name
+			return true, name .. " (already held)"
+		end
+	end
+
+	local owned = ownedMap()
+	if not owned then
+		return false, "owned gun list unavailable"
+	end
+	local best
+	for _, gun in ipairs(gunList()) do
+		if owned[gun.Id] and (not best or (gun.Order or 0) > (best.Order or 0)) then
+			best = gun
+		end
+	end
+	if not best then
+		return false, "no gun owned"
+	end
+	local name = tostring(best.Name or best.Id)
+	if equippedGunId() ~= best.Id then
+		pcall(function()
+			GunShopEquip:FireServer(best.Id)
+		end)
+	end
+	stats.lastEquip = name
+	return true, name
+end
+
+-- Sells everything the server will take. RemoteFunction returns the result;
+-- RemoteEvent gets a plain call with no arguments.
+local function sellNow()
+	if not sellRemote then
+		return false, "no sell remote found"
+	end
+	local ok, result = pcall(function()
+		if sellRemote:IsA("RemoteFunction") then
+			return sellRemote:InvokeServer()
+		end
+		sellRemote:FireServer()
+		return true
+	end)
+	if not ok then
+		return false, "sell call failed"
+	end
+	stats.sells = stats.sells + 1
+	if result == true then
+		return true, "sent"
+	end
+	return true, tostring(result)
+end
+
+local function listRemotes()
+	local names = {}
+	for _, inst in ipairs(Remotes:GetChildren()) do
+		names[#names + 1] = inst.Name .. " (" .. inst.ClassName .. ")"
+	end
+	table.sort(names)
+	print("[Snipe] remotes in ReplicatedStorage.Remotes:")
+	for _, line in ipairs(names) do
+		print("  " .. line)
+	end
+	return #names
+end
+
+---------------------------------------------------------------------------
 -- Rayfield UI
 ---------------------------------------------------------------------------
 
@@ -626,6 +801,7 @@ end
 
 local shootTab = Window:CreateTab("Auto Shoot", 4483362458)
 local watchTab = Window:CreateTab("Rare Watch", 4483362458)
+local invTab = Window:CreateTab("Inventory", 4483362458)
 local sessionTab = Window:CreateTab("Session", 4483362458)
 
 -- Paragraph boxes are not in every Rayfield build. Try a paragraph first,
@@ -754,6 +930,88 @@ watchTab:CreateButton({
 	end,
 })
 
+-- Unload goes first in the tab. A long tab needs scrolling, so a button
+-- at the bottom can sit out of sight. The top is always on screen.
+sessionTab:CreateSection("Unload")
+
+sessionTab:CreateButton({
+	Name = "Unload UI",
+	Callback = function()
+		cfg.autoShoot = false
+		notify("Unload UI", "closing the window")
+		-- Defer: the notify needs one frame before the window is destroyed.
+		task.defer(function()
+			local api = shared.SnipeForAnimalsMain
+			if api and api.destroy then
+				pcall(api.destroy)
+			end
+		end)
+	end,
+})
+
+print("[Snipe] Session tab: Unload UI button added")
+
+invTab:CreateSection("Equip best gun")
+
+invTab:CreateToggle({
+	Name = "Auto Equip Best",
+	CurrentValue = false,
+	Flag = "AutoEquip",
+	Callback = function(value)
+		cfg.autoEquip = value
+		if value then
+			local ok, name = equipBest()
+			notify("Auto Equip Best", tostring(name))
+		end
+	end,
+})
+
+invTab:CreateButton({
+	Name = "Equip best now",
+	Callback = function()
+		local ok, name = equipBest()
+		notify("Equip best", tostring(name))
+	end,
+})
+
+invTab:CreateSection("Sell")
+
+if sellRemote then
+	textBox(invTab, "Sell remote", "Using " .. sellRemote.Name .. ". Sell now calls it once. Auto Sell calls it on the timer below.")
+end
+
+invTab:CreateToggle({
+	Name = "Auto Sell",
+	CurrentValue = false,
+	Flag = "AutoSell",
+	Callback = function(value)
+		cfg.autoSell = value
+		if value and not sellRemote then
+			notify("Auto Sell", "no sell remote found - open Session, press List remotes")
+		end
+	end,
+})
+
+invTab:CreateSlider({
+	Name = "Sell every",
+	Range = { 5, 120 },
+	Increment = 5,
+	Suffix = "s",
+	CurrentValue = 30,
+	Flag = "SellDelay",
+	Callback = function(value)
+		cfg.sellDelay = value
+	end,
+})
+
+invTab:CreateButton({
+	Name = "Sell now",
+	Callback = function()
+		local ok, result = sellNow()
+		notify("Sell", ok and ("sent - " .. tostring(result)) or tostring(result))
+	end,
+})
+
 sessionTab:CreateSection("Session")
 
 local statusParagraph = textBox(sessionTab, "Status", statusText())
@@ -771,24 +1029,15 @@ sessionTab:CreateButton({
 	end,
 })
 
-sessionTab:CreateSection("Unload")
-
-textBox(sessionTab, "Unload UI", "The button below closes the window and stops every loop. Run the router again to load it back. Auto Shoot turns off first, so no shot fires after the window closes.")
-
 sessionTab:CreateButton({
-	Name = "Unload UI",
+	Name = "List remotes (console)",
 	Callback = function()
-		cfg.autoShoot = false
-		notify("Unload UI", "closing the window")
-		-- Defer: the notify needs one frame before the window is destroyed.
-		task.defer(function()
-			local api = shared.SnipeForAnimalsMain
-			if api and api.destroy then
-				pcall(api.destroy)
-			end
-		end)
+		local count = listRemotes()
+		notify("Remotes", count .. " names printed in the console")
 	end,
 })
+
+textBox(sessionTab, "About unload", "Unload UI closes the window and stops every loop. Run the router again to load it back.")
 
 ---------------------------------------------------------------------------
 -- loops
@@ -798,6 +1047,8 @@ local lastShot = 0
 local lastWatch = 0
 local lastStatus = 0
 local lastLine = 0
+local lastEquip = 0
+local lastSell = 0
 
 track(RunService.Heartbeat:Connect(function()
 	if dead then
@@ -827,6 +1078,16 @@ track(RunService.Heartbeat:Connect(function()
 		end
 	end
 
+	if cfg.autoEquip and now - lastEquip >= 3 then
+		lastEquip = now
+		pcall(equipBest)
+	end
+
+	if cfg.autoSell and now - lastSell >= cfg.sellDelay then
+		lastSell = now
+		pcall(sellNow)
+	end
+
 	if now - lastStatus >= 1 then
 		lastStatus = now
 		refreshStatus()
@@ -844,6 +1105,8 @@ local function destroy()
 	unloaded = true
 	dead = true
 	cfg.autoShoot = false
+	cfg.autoEquip = false
+	cfg.autoSell = false
 
 	for _, connection in ipairs(conns) do
 		pcall(function()
