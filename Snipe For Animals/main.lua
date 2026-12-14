@@ -235,6 +235,16 @@ end
 local notify = function() end
 local refreshStatus = function() end
 
+-- Loop timers. They are declared before the UI, so a toggle callback can
+-- reset one and the running loop sees the new value.
+local lastShot = 0
+local lastWatch = 0
+local lastStatus = 0
+local lastLine = 0
+local lastEquip = 0
+local lastSell = 0
+local lastSay = 0
+
 ---------------------------------------------------------------------------
 -- herd access
 ---------------------------------------------------------------------------
@@ -594,10 +604,12 @@ local function statusText()
 			rares = rares + 1
 		end
 	end
-	return ("herd %d | rarest here %d | reachZ %s | shots %d | caught %d | refused %d | last %s"):format(
+	return ("herd %d | rarest here %d | reachZ %s | auto %s %.2fs | shots %d | caught %d | refused %d | last %s"):format(
 		#models,
 		rares,
 		edge and tostring(math.floor(edge)) or "?",
+		cfg.autoShoot and "ON" or "off",
+		tonumber(cfg.delay) or 0,
 		stats.shots,
 		stats.caught,
 		stats.refused,
@@ -837,6 +849,11 @@ shootTab:CreateToggle({
 	Flag = "AutoShoot",
 	Callback = function(value)
 		cfg.autoShoot = value
+		print("[Snipe] auto shoot " .. (value and "on" or "off"))
+		if value then
+			-- Fire at once instead of waiting out the first delay.
+			lastShot = 0
+		end
 		notify("Auto Shoot", value and "on" or "off")
 	end,
 })
@@ -1043,13 +1060,6 @@ textBox(sessionTab, "About unload", "Unload UI closes the window and stops every
 -- loops
 ---------------------------------------------------------------------------
 
-local lastShot = 0
-local lastWatch = 0
-local lastStatus = 0
-local lastLine = 0
-local lastEquip = 0
-local lastSell = 0
-
 track(RunService.Heartbeat:Connect(function()
 	if dead then
 		return
@@ -1068,13 +1078,28 @@ track(RunService.Heartbeat:Connect(function()
 		pcall(watchRares)
 	end
 
-	if cfg.autoShoot and now - lastShot >= cfg.delay then
-		local target = pickTarget()
+	local delay = tonumber(cfg.delay) or baseDelay
+	if delay < baseDelay then
+		delay = baseDelay
+	end
+	if cfg.autoShoot and now - lastShot >= delay then
+		lastShot = now
+		local target, reason = pickTarget()
 		if target then
-			lastShot = now
-			shoot(target)
+			local ok, err = shoot(target)
+			if ok then
+				print(("[Snipe] auto shot %s [%s]"):format(tostring(target.name), tostring(target.tier)))
+			else
+				stats.lastReason = tostring(err)
+				print("[Snipe] auto shot failed: " .. tostring(err))
+			end
 		else
-			stats.lastReason = "no target"
+			stats.lastReason = tostring(reason)
+			-- Quiet report, at most every 2s, so a wait is visible in the console.
+			if now - lastSay >= 2 then
+				lastSay = now
+				print("[Snipe] auto: waiting - " .. tostring(reason))
+			end
 		end
 	end
 
