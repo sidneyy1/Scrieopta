@@ -27,6 +27,14 @@
 	The game's own x2 tap button sends the same empty call. The game keeps
 	a tap cooldown in PlayerGui.Private attribute "AfkTapAt", so the boost
 	fires when that time has passed and the boost is about to run out.
+
+	Upgrades tab: auto upgrade the training area, auto buy the next gun and
+	auto upgrade the base. Same calls the game's own boards send:
+		AfkUpgrade:FireServer()        (UpgradePopup, training dummy level)
+		GunShopBuy:FireServer(gunId)   (GunShopHud, buy a gun)
+		FarmUpgrade:FireServer()       (FarmBoard, base level)
+	Prices come from Farm.Prices, AfkStation.Levels and GunShop.ById, and the
+	buy waits until the player attribute "Money" covers the price.
 ]]
 
 local Players = game:GetService("Players")
@@ -41,8 +49,8 @@ local LocalPlayer = Players.LocalPlayer
 -- The loading screen shows these, so a re-run proves the new file loaded.
 ---------------------------------------------------------------------------
 
-local BUILD = "2026-12-14d"
-local CHANGES = "New Training tab: Auto 2x fires Remotes.AfkBoost while you are in training - Auto Shoot still shoots only in the best biome you can reach"
+local BUILD = "2026-12-14e"
+local CHANGES = "New Upgrades tab: auto upgrade the training area, auto buy the next gun, auto upgrade the base - Auto 2x stays in Training - Auto Shoot stays in the best biome you can reach"
 
 -- Re-execution guard: one window per session.
 local shared = getgenv and getgenv() or _G
@@ -82,6 +90,9 @@ local Herd = tryRequire(Shared, "Herd")
 local ScopeReach = tryRequire(Shared, "ScopeReach")
 local AnimalIndex = tryRequire(Shared, "AnimalIndex")
 local Clock = tryRequire(Shared, "Clock")
+local Farm = tryRequire(Shared, "Farm")
+local AfkStation = tryRequire(Shared, "AfkStation")
+local GunShop = tryRequire(Shared, "GunShop")
 
 local ShotFx = Remotes:FindFirstChild("ShotFx")
 local ShotTarget = Remotes:FindFirstChild("ShotTarget")
@@ -102,6 +113,10 @@ if AfkBoost then
 else
 	warn("[Snipe] AfkBoost remote missing - auto 2x will not work")
 end
+
+local FarmUpgrade = Remotes:FindFirstChild("FarmUpgrade")
+local AfkUpgrade = Remotes:FindFirstChild("AfkUpgrade")
+local GunShopBuy = Remotes:FindFirstChild("GunShopBuy")
 
 local baseDelay = (Herd and Herd.ShotCooldown or 0.3) + 0.05
 
@@ -252,6 +267,10 @@ local cfg = {
 	autoSell = false,
 	sellDelay = 30,
 	autoBoost = false,
+	autoTrain = false,
+	autoGun = false,
+	autoBase = false,
+	upgradeDelay = 3,
 }
 
 local stats = {
@@ -262,6 +281,7 @@ local stats = {
 	sells = 0,
 	boosts = 0,
 	lastBoost = "-",
+	upgrades = 0,
 	lastTarget = "-",
 	lastReason = "-",
 	lastEquip = "-",
@@ -291,6 +311,7 @@ local lastLine = 0
 local lastEquip = 0
 local lastSell = 0
 local lastBoost = 0
+local lastUpgrade = 0
 local lastSay = 0
 
 ---------------------------------------------------------------------------
@@ -668,6 +689,15 @@ if CatchAnnounce then
 	end))
 end
 
+-- A level change is the server's answer, so print it.
+track(LocalPlayer:GetAttributeChangedSignal("FarmLevel"):Connect(function()
+	print("[Snipe] base level now " .. tostring(LocalPlayer:GetAttribute("FarmLevel")))
+end))
+
+track(LocalPlayer:GetAttributeChangedSignal("AfkTargetLevel"):Connect(function()
+	print("[Snipe] training area level now " .. tostring(LocalPlayer:GetAttribute("AfkTargetLevel")))
+end))
+
 -- Entering training should boost at once, not after the next full wait.
 track(LocalPlayer:GetAttributeChangedSignal("AfkTraining"):Connect(function()
 	lastBoost = 0
@@ -863,6 +893,218 @@ local function boostNow(force)
 end
 
 ---------------------------------------------------------------------------
+-- upgrades: training area, next gun, base
+---------------------------------------------------------------------------
+
+-- The game's own boards send these calls:
+--   UpgradePopup -> AfkUpgrade:FireServer()      training dummy level
+--   GunShopHud   -> GunShopBuy:FireServer(id)    own a gun
+--   FarmBoard    -> FarmUpgrade:FireServer()     base (farm) level
+-- Prices are read from the game's tables, so a price change is followed.
+-- Money is the player attribute "Money"; the HUD reads the same value.
+
+local function money()
+	local value = LocalPlayer:GetAttribute("Money")
+	if type(value) ~= "number" then
+		return 0
+	end
+	return value
+end
+
+local function shortNum(value)
+	if type(value) ~= "number" then
+		return "?"
+	end
+	if value >= 1e15 then
+		return ("%.2fQ"):format(value / 1e15)
+	elseif value >= 1e12 then
+		return ("%.2fT"):format(value / 1e12)
+	elseif value >= 1e9 then
+		return ("%.2fB"):format(value / 1e9)
+	elseif value >= 1e6 then
+		return ("%.2fM"):format(value / 1e6)
+	elseif value >= 1e3 then
+		return ("%.2fK"):format(value / 1e3)
+	end
+	return tostring(math.floor(value))
+end
+
+-- Base: level from the player attribute, cost from Farm.Prices.
+local function baseNext()
+	local level = LocalPlayer:GetAttribute("FarmLevel")
+	if type(level) ~= "number" or not Farm or type(Farm.Prices) ~= "table" then
+		return nil, nil
+	end
+	local cost = Farm.Prices[level + 1]
+	if type(cost) ~= "number" then
+		return nil, nil
+	end
+	return level + 1, cost
+end
+
+-- Training area: level from the player attribute, cost from AfkStation.Levels.
+local function trainNext()
+	local level = LocalPlayer:GetAttribute("AfkTargetLevel")
+	if type(level) ~= "number" or not AfkStation or not AfkStation.after then
+		return nil, nil
+	end
+	local ok, entry = pcall(AfkStation.after, level)
+	if not ok or type(entry) ~= "table" or type(entry.Price) ~= "number" then
+		return nil, nil
+	end
+	return entry.Name or tostring(level + 1), entry.Price
+end
+
+-- Next gun: the lowest Order that the player does not own yet.
+local function gunNext()
+	if not GunShop or type(GunShop.ById) ~= "table" then
+		return nil
+	end
+	local owned = {}
+	if GunShop.owned then
+		local ok, set = pcall(GunShop.owned, LocalPlayer)
+		if ok and type(set) == "table" then
+			owned = set
+		end
+	end
+	local best = nil
+	for _, entry in pairs(GunShop.ById) do
+		if type(entry) == "table" and entry.Id and not owned[entry.Id] then
+			if not best or (entry.Order or 0) < (best.Order or 0) then
+				best = entry
+			end
+		end
+	end
+	return best
+end
+
+local function gunPrice(entry)
+	if not entry then
+		return nil
+	end
+	if GunShop and GunShop.price then
+		local ok, value = pcall(GunShop.price, LocalPlayer, entry)
+		if ok and type(value) == "number" then
+			return value
+		end
+	end
+	return entry.Price
+end
+
+-- One print per level, not one per attempt.
+local sentLevel = { base = nil, train = nil, gun = nil }
+
+local function upgradeBase(force)
+	if not FarmUpgrade then
+		return false, "FarmUpgrade remote missing"
+	end
+	local level, cost = baseNext()
+	if not level then
+		return false, "base is at the top level"
+	end
+	if not force and money() < cost then
+		return false, ("base needs %s, you have %s"):format(shortNum(cost), shortNum(money()))
+	end
+	local ok, err = pcall(function()
+		FarmUpgrade:FireServer()
+	end)
+	if not ok then
+		return false, "base upgrade call failed: " .. tostring(err)
+	end
+	stats.upgrades = stats.upgrades + 1
+	if sentLevel.base ~= level then
+		sentLevel.base = level
+		print("[Snipe] base upgrade sent -> level " .. level)
+	end
+	return true, "base upgrade sent for level " .. level
+end
+
+-- The game's own popup only sends this while the player is in training, so
+-- the auto loop keeps the same rule. The button sends it at any time.
+local function upgradeTrain(force)
+	if not AfkUpgrade then
+		return false, "AfkUpgrade remote missing"
+	end
+	local name, cost = trainNext()
+	if not name then
+		return false, "training area is at the top level"
+	end
+	if not inTraining() then
+		return false, "not in training - sit down first"
+	end
+	if not force and money() < cost then
+		return false, ("training area needs %s, you have %s"):format(shortNum(cost), shortNum(money()))
+	end
+	local ok, err = pcall(function()
+		AfkUpgrade:FireServer()
+	end)
+	if not ok then
+		return false, "training upgrade call failed: " .. tostring(err)
+	end
+	stats.upgrades = stats.upgrades + 1
+	if sentLevel.train ~= name then
+		sentLevel.train = name
+		print("[Snipe] training area upgrade sent -> " .. tostring(name))
+	end
+	return true, "training area upgrade sent for " .. tostring(name)
+end
+
+local function buyNextGun(force)
+	if not GunShopBuy then
+		return false, "GunShopBuy remote missing"
+	end
+	local entry = gunNext()
+	if not entry then
+		return false, "you own every gun"
+	end
+	local cost = gunPrice(entry) or 0
+	if not force and money() < cost then
+		return false, ("%s needs %s, you have %s"):format(tostring(entry.Name), shortNum(cost), shortNum(money()))
+	end
+	local ok, err = pcall(function()
+		GunShopBuy:FireServer(entry.Id)
+	end)
+	if not ok then
+		return false, "gun buy call failed: " .. tostring(err)
+	end
+	stats.upgrades = stats.upgrades + 1
+	if sentLevel.gun ~= entry.Id then
+		sentLevel.gun = entry.Id
+		print(("[Snipe] gun buy sent: %s (id %s)"):format(tostring(entry.Name), tostring(entry.Id)))
+	end
+	return true, ("%s sent for %s"):format(tostring(entry.Name), shortNum(cost))
+end
+
+local function upgradesText()
+	local baseLevel, baseCost = baseNext()
+	local trainName, trainCost = trainNext()
+	local entry = gunNext()
+	local moneyNow = money()
+	local parts = {
+		"money " .. shortNum(moneyNow),
+		"base " .. tostring(LocalPlayer:GetAttribute("FarmLevel") or "?"),
+	}
+	if baseLevel then
+		parts[#parts + 1] = "next " .. shortNum(baseCost)
+	else
+		parts[#parts + 1] = "top level"
+	end
+	parts[#parts + 1] = "training " .. tostring(LocalPlayer:GetAttribute("AfkTargetLevel") or "?")
+	if trainName then
+		parts[#parts + 1] = "next " .. tostring(trainName) .. " " .. shortNum(trainCost)
+	else
+		parts[#parts + 1] = "top level"
+	end
+	if entry then
+		parts[#parts + 1] = ("gun %s %s"):format(tostring(entry.Name), shortNum(gunPrice(entry)))
+	else
+		parts[#parts + 1] = "all guns owned"
+	end
+	parts[#parts + 1] = "sent " .. tostring(stats.upgrades)
+	return table.concat(parts, " | ")
+end
+
+---------------------------------------------------------------------------
 -- Rayfield UI
 ---------------------------------------------------------------------------
 
@@ -895,6 +1137,7 @@ local shootTab = Window:CreateTab("Auto Shoot", 4483362458)
 local watchTab = Window:CreateTab("Rare Watch", 4483362458)
 local invTab = Window:CreateTab("Inventory", 4483362458)
 local trainTab = Window:CreateTab("Training", 4483362458)
+local upTab = Window:CreateTab("Upgrades", 4483362458)
 local sessionTab = Window:CreateTab("Session", 4483362458)
 
 -- Paragraph boxes are not in every Rayfield build. Try a paragraph first,
@@ -1150,6 +1393,99 @@ local trainStatus = textBox(trainTab, "Training status", trainingText())
 
 textBox(trainTab, "How it works", "The game gives x2 training points for a short time when you tap the x2 button. This sends the same call while you sit in training, so the 2x stays on. It does nothing outside training.")
 
+upTab:CreateSection("Training area")
+
+upTab:CreateToggle({
+	Name = "Auto upgrade training area",
+	CurrentValue = false,
+	Flag = "AutoTrainUpgrade",
+	Callback = function(value)
+		cfg.autoTrain = value
+		lastUpgrade = 0
+		if value and not AfkUpgrade then
+			notify("Training area", "AfkUpgrade remote missing - upgrade will not work")
+		else
+			notify("Training area", value and "auto upgrade on - only while in training" or "off")
+		end
+	end,
+})
+
+upTab:CreateButton({
+	Name = "Upgrade training area now",
+	Callback = function()
+		local ok, result = upgradeTrain(true)
+		notify("Training area", tostring(result))
+	end,
+})
+
+upTab:CreateSection("Next gun")
+
+upTab:CreateToggle({
+	Name = "Auto buy next gun",
+	CurrentValue = false,
+	Flag = "AutoGun",
+	Callback = function(value)
+		cfg.autoGun = value
+		lastUpgrade = 0
+		if value and not GunShopBuy then
+			notify("Next gun", "GunShopBuy remote missing - buying will not work")
+		else
+			notify("Next gun", value and "auto buy on" or "off")
+		end
+	end,
+})
+
+upTab:CreateButton({
+	Name = "Buy next gun now",
+	Callback = function()
+		local ok, result = buyNextGun(true)
+		notify("Next gun", tostring(result))
+	end,
+})
+
+upTab:CreateSection("Base")
+
+upTab:CreateToggle({
+	Name = "Auto upgrade base",
+	CurrentValue = false,
+	Flag = "AutoBase",
+	Callback = function(value)
+		cfg.autoBase = value
+		lastUpgrade = 0
+		if value and not FarmUpgrade then
+			notify("Base", "FarmUpgrade remote missing - upgrade will not work")
+		else
+			notify("Base", value and "auto upgrade on" or "off")
+		end
+	end,
+})
+
+upTab:CreateButton({
+	Name = "Upgrade base now",
+	Callback = function()
+		local ok, result = upgradeBase(true)
+		notify("Base", tostring(result))
+	end,
+})
+
+upTab:CreateSlider({
+	Name = "Try again every",
+	Range = { 1, 15 },
+	Increment = 1,
+	Suffix = "s",
+	CurrentValue = 3,
+	Flag = "UpgradeDelay",
+	Callback = function(value)
+		cfg.upgradeDelay = value
+	end,
+})
+
+upTab:CreateSection("Status")
+
+local upgradeStatus = textBox(upTab, "Upgrades", upgradesText())
+
+textBox(upTab, "How it works", "The script reads the price from the game tables. It sends a buy only when your money covers the price. The training area upgrade works only while you sit in training, like the game's own popup.")
+
 sessionTab:CreateSection("Session")
 
 local statusParagraph = textBox(sessionTab, "Status", statusText())
@@ -1159,6 +1495,9 @@ refreshStatus = function()
 	end)
 	pcall(function()
 		trainStatus:Set({ Title = "Training status", Content = trainingText() })
+	end)
+	pcall(function()
+		upgradeStatus:Set({ Title = "Upgrades", Content = upgradesText() })
 	end)
 end
 
@@ -1251,6 +1590,19 @@ track(RunService.Heartbeat:Connect(function()
 		end
 	end
 
+	if (cfg.autoTrain or cfg.autoGun or cfg.autoBase) and now - lastUpgrade >= cfg.upgradeDelay then
+		lastUpgrade = now
+		if cfg.autoTrain and inTraining() then
+			pcall(upgradeTrain)
+		end
+		if cfg.autoGun then
+			pcall(buyNextGun)
+		end
+		if cfg.autoBase then
+			pcall(upgradeBase)
+		end
+	end
+
 	if now - lastStatus >= 1 then
 		lastStatus = now
 		refreshStatus()
@@ -1271,6 +1623,9 @@ local function destroy()
 	cfg.autoEquip = false
 	cfg.autoSell = false
 	cfg.autoBoost = false
+	cfg.autoTrain = false
+	cfg.autoGun = false
+	cfg.autoBase = false
 
 	for _, connection in ipairs(conns) do
 		pcall(function()
