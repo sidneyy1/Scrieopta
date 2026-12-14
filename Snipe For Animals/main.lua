@@ -628,6 +628,31 @@ local shootTab = Window:CreateTab("Auto Shoot", 4483362458)
 local watchTab = Window:CreateTab("Rare Watch", 4483362458)
 local sessionTab = Window:CreateTab("Session", 4483362458)
 
+-- Paragraph boxes are not in every Rayfield build. Try a paragraph first,
+-- then a label. A failed box must not stop the script.
+local function textBox(tab, title, content)
+	local ok, para = pcall(function()
+		return tab:CreateParagraph({ Title = title, Content = content })
+	end)
+	if ok and para then
+		return para
+	end
+	warn("[Snipe] Paragraph failed: " .. tostring(para))
+	local okLabel, label = pcall(function()
+		return tab:CreateLabel(title .. " - " .. content)
+	end)
+	if okLabel and label then
+		return {
+			Set = function(_, settings)
+				pcall(function()
+					label:Set(tostring(settings.Title) .. " - " .. tostring(settings.Content))
+				end)
+			end,
+		}
+	end
+	return { Set = function() end }
+end
+
 shootTab:CreateSection("Auto shoot")
 
 shootTab:CreateToggle({
@@ -653,10 +678,7 @@ shootTab:CreateDropdown({
 	end,
 })
 
-shootTab:CreateParagraph({
-	Title = "Target rule",
-	Content = "Rarest = the last tier of the animal's own biome. Commons = the first tier. Falls back to the highest or lowest rank on screen.",
-})
+textBox(shootTab, "Target rule", "Rarest = the last tier of the animal's own biome. Commons = the first tier. Falls back to the highest or lowest rank on screen.")
 
 shootTab:CreateSlider({
 	Name = "Fire delay",
@@ -721,10 +743,7 @@ watchTab:CreateToggle({
 	end,
 })
 
-watchTab:CreateParagraph({
-	Title = "Why every biome's last tier",
-	Content = "Each biome has its own top tier. Farm ends at Mystery, Ocean ends at Mystery, Subzero ends at Mystery - the names differ. The watch reads Shared.Eggs.tierOf and the creature index, so it follows the live tables.",
-})
+textBox(watchTab, "Why every biome's last tier", "Each biome has its own top tier. Farm ends at Mystery, Ocean ends at Mystery, Subzero ends at Mystery - the names differ. The watch reads Shared.Eggs.tierOf and the creature index, so it follows the live tables.")
 
 watchTab:CreateButton({
 	Name = "Scan now",
@@ -737,7 +756,7 @@ watchTab:CreateButton({
 
 sessionTab:CreateSection("Session")
 
-local statusParagraph = sessionTab:CreateParagraph({ Title = "Status", Content = statusText() })
+local statusParagraph = textBox(sessionTab, "Status", statusText())
 refreshStatus = function()
 	pcall(function()
 		statusParagraph:Set({ Title = "Status", Content = statusText() })
