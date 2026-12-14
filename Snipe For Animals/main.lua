@@ -771,12 +771,22 @@ sessionTab:CreateButton({
 	end,
 })
 
+sessionTab:CreateSection("Unload")
+
+textBox(sessionTab, "Unload UI", "The button below closes the window and stops every loop. Run the router again to load it back. Auto Shoot turns off first, so no shot fires after the window closes.")
+
 sessionTab:CreateButton({
-	Name = "Unload script",
+	Name = "Unload UI",
 	Callback = function()
-		if shared.SnipeForAnimalsMain then
-			shared.SnipeForAnimalsMain.destroy()
-		end
+		cfg.autoShoot = false
+		notify("Unload UI", "closing the window")
+		-- Defer: the notify needs one frame before the window is destroyed.
+		task.defer(function()
+			local api = shared.SnipeForAnimalsMain
+			if api and api.destroy then
+				pcall(api.destroy)
+			end
+		end)
 	end,
 })
 
