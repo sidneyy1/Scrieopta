@@ -1,36 +1,31 @@
 --[[
-	Snipe For Animals - auto snipe / auto catch + supports (Rayfield UI)
+	Snipe For Animals - auto snipe / auto catch + supports (v2, Rayfield UI)
 	PlaceId 134649509355224 | UniverseId 10776692342 | Marde Studios
 
-	Built from the ReplicatedStorage + StarterPlayerScripts export.
-	What the export proved (this is the whole shot path, nothing invented):
+	v2 fixes from the v1 no-fire report:
+	  1. Distance sort was inverted (Farthest picked Nearest). Fixed with an
+	     explicit comparator instead of a score.
+	  2. Line Lock is ON by default. HerdRefused has a "Line" reason, so the
+	     server checks where you stand; v1 left you at spawn. Line Lock puts
+	     you on the exact pad the game uses for scope entry:
+	     ScopeReach.lineOf(ScopeZone pad) -> top-centre + facing.
+	  3. Zoom handshake. ScopeUse:FireServer(fraction 0..1) is the only zoom
+	     signal the server gets (Client_ScopePower). v1 never sent it, so the
+	     server still believed zoom 0 = shortest reach. Now sent at 1.0
+	     (max) before the shot, throttled.
+	  4. On-screen log. Every attempt reports target / distance / Z / edge /
+	     canShoot, and every HerdRefused or CatchAnnounce is printed. No more
+	     silent failure.
+	  5. Empty-herd banner. HerdView only exists near the hunting line, so a
+	     zero count means you are at the pen, not that the script is dead.
 
-	  ReplicatedStorage.Remotes.ShotFx        :FireServer(hitPosition)
-	  ReplicatedStorage.Remotes.ShotTarget    :FireServer(targetModel, hitPosition)
-	  ReplicatedStorage.Remotes.HerdShoot     :FireServer(herdId, luckySnipeOn)
-	  ReplicatedStorage.Remotes.HerdRefused   :OnClientEvent(herdId, reason)
-	  ReplicatedStorage.Remotes.CatchAnnounce :OnClientEvent(...)
-
-	  Client_Hunt_LocalScript fire(), lines 621-686:
-	    canShoot(localPlayer, hitPosition.Z) gate -> ShotFx(pos)
-	    -> ShotTarget(model, pos) -> HerdShoot(model:GetAttribute("HerdId"), lucky)
-
-	  The animal is a Model under workspace.HerdView with attribute "HerdId"
-	  set by Client_CaveWalkers. Distance is measured on world Z against
-	  ScopeReach.edge(zoom) = lineZ + 100 + (zoom-1)*20, clamped to rangeEnd.
-	  Server re-checks and refuses with reason "Far" - that one is not fakeable
-	  client-side, so this script respects the gate by default.
-
-	  Refusal reasons (Client_Hunt v_u_222): Wait Gone Yours Event Line
-	  Tutorial Loading | Far (silent).
-
-	Supports (all call sites verified in the export):
-	  FreeChestClaim:FireServer()                 Client_FreeChest line ~186
-	  FarmUpgrade:FireServer()                    Client_FarmBoard line 25
-	  AfkBoost:FireServer()                       Client_AfkStation line 499
-	  GunShopBuy:FireServer(gunId)                Client_GunShopHud line 282
-	  GunShopEquip:FireServer(gunId)              Client_GunShopHud line 275
-	  LuckySnipeSwitch:FireServer(bool)           Client_LuckySnipeSwitch
+	Verified shot path (Client_Hunt fire(), lines 621-686):
+	  canShoot(localPlayer, hitPosition.Z)
+	  -> ShotFx:FireServer(hitPosition)
+	  -> ShotTarget:FireServer(targetModel, hitPosition)
+	  -> HerdShoot:FireServer(herdId, luckySnipeOn)
+	Animal = Model under workspace.HerdView with attribute "HerdId".
+	Reach: ScopeReach.edge(zoom) = lineZ + 100 + (zoom-1)*20, clamped to rangeEnd.
 
 	Load:
 	  loadstring(game:HttpGet("https://raw.githubusercontent.com/sidneyy1/Scrieopta/main/Snipe%20For%20Animals/snipe_auto.lua"))()
@@ -50,30 +45,48 @@ if not Remotes then
 	return
 end
 
-local function remote(name)
-	local r = Remotes:FindFirstChild(name)
-	if not r then
-		warn("[Snipe] remote missing: " .. name)
+-- name, required
+local REMOTE_NAMES = {
+	{ "ShotFx", true },
+	{ "ShotTarget", true },
+	{ "HerdShoot", true },
+	{ "HerdRefused", true },
+	{ "CatchAnnounce", true },
+	{ "ScopeUse", true },
+	{ "FreeChestClaim", false },
+	{ "FarmUpgrade", false },
+	{ "AfkBoost", false },
+	{ "GunShopBuy", false },
+	{ "GunShopEquip", false },
+	{ "LuckySnipeSwitch", false },
+}
+
+local R = {}
+local missingRequired = {}
+for _, entry in ipairs(REMOTE_NAMES) do
+	local name, required = entry[1], entry[2]
+	local inst = Remotes:FindFirstChild(name)
+	R[name] = inst
+	if required and not inst then
+		table.insert(missingRequired, name)
 	end
-	return r
 end
 
-local HerdShoot = remote("HerdShoot")
-local ShotTarget = remote("ShotTarget")
-local ShotFx = remote("ShotFx")
-local HerdRefused = remote("HerdRefused")
-local CatchAnnounce = remote("CatchAnnounce")
-local FreeChestClaim = remote("FreeChestClaim")
-local FarmUpgrade = remote("FarmUpgrade")
-local AfkBoost = remote("AfkBoost")
-local GunShopBuy = remote("GunShopBuy")
-local GunShopEquip = remote("GunShopEquip")
-local LuckySnipeSwitch = remote("LuckySnipeSwitch")
+local ShotFx = R.ShotFx
+local ShotTarget = R.ShotTarget
+local HerdShoot = R.HerdShoot
+local HerdRefused = R.HerdRefused
+local CatchAnnounce = R.CatchAnnounce
+local ScopeUse = R.ScopeUse
+local FreeChestClaim = R.FreeChestClaim
+local FarmUpgrade = R.FarmUpgrade
+local AfkBoost = R.AfkBoost
+local GunShopBuy = R.GunShopBuy
+local GunShopEquip = R.GunShopEquip
+local LuckySnipeSwitch = R.LuckySnipeSwitch
 
--- Shared modules the game itself requires. All optional: a missing module
--- degrades one feature, it never kills the script.
 local Shared = ReplicatedStorage:WaitForChild("Shared", 30)
-local ScopeReach, GunShop, Herd
+local ScopeReach, GunShop, Herd, GunVisuals
 
 local function tryRequire(parent, child)
 	if not parent then
@@ -94,9 +107,8 @@ end
 ScopeReach = tryRequire(Shared, "ScopeReach")
 GunShop = tryRequire(Shared, "GunShop")
 Herd = tryRequire(Shared, "Herd")
+GunVisuals = tryRequire(Shared, "GunVisuals")
 
--- Server shot cooldown is Herd.ShotCooldown (0.3s); the real client waits
--- cooldown + 0.05 so its own shots are never swallowed.
 local baseDelay = (Herd and Herd.ShotCooldown or 0.3) + 0.05
 
 local cfg = {
@@ -104,8 +116,9 @@ local cfg = {
 	delay = baseDelay,
 	mode = "Farthest",
 	onlyInReach = true,
+	lineLock = true,
+	zoomHandshake = true,
 	aimCamera = false,
-	standOnLine = false,
 	lucky = false,
 	autoBuyGun = false,
 	autoEquip = false,
@@ -123,10 +136,77 @@ local stats = {
 }
 
 ---------------------------------------------------------------------------
+-- on-screen log (always on, small, bottom-left)
+---------------------------------------------------------------------------
+
+local logLines = {}
+local LOG_MAX = 7
+local logLabel
+
+local function renderLog()
+	if not logLabel then
+		return
+	end
+	local out = {}
+	for i = #logLines, 1, -1 do
+		table.insert(out, logLines[i])
+	end
+	logLabel.Text = table.concat(out, "\n")
+end
+
+local function log(fmt, ...)
+	local line
+	if select("#", ...) > 0 then
+		local ok, formatted = pcall(string.format, fmt, ...)
+		line = ok and formatted or tostring(fmt)
+	else
+		line = tostring(fmt)
+	end
+	table.insert(logLines, line)
+	while #logLines > LOG_MAX do
+		table.remove(logLines, 1)
+	end
+	print("[Snipe] " .. line)
+	renderLog()
+end
+
+local okGui = pcall(function()
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "SnipeLog"
+	gui.ResetOnSpawn = false
+	gui.DisplayOrder = 900
+	gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+
+	local frame = Instance.new("Frame")
+	frame.Size = UDim2.fromOffset(360, 118)
+	frame.Position = UDim2.new(0, 12, 1, -130)
+	frame.BackgroundColor3 = Color3.fromRGB(12, 12, 14)
+	frame.BackgroundTransparency = 0.25
+	frame.BorderSizePixel = 0
+	frame.Parent = gui
+
+	logLabel = Instance.new("TextLabel")
+	logLabel.Size = UDim2.new(1, -12, 1, -8)
+	logLabel.Position = UDim2.fromOffset(6, 4)
+	logLabel.BackgroundTransparency = 1
+	logLabel.Font = Enum.Font.Code
+	logLabel.TextSize = 11
+	logLabel.TextColor3 = Color3.fromRGB(190, 210, 190)
+	logLabel.TextXAlignment = Enum.TextXAlignment.Left
+	logLabel.TextYAlignment = Enum.TextYAlignment.Top
+	logLabel.TextWrapped = true
+	logLabel.Text = ""
+	logLabel.Parent = frame
+end)
+
+if not okGui then
+	logLabel = nil
+end
+
+---------------------------------------------------------------------------
 -- reach
 ---------------------------------------------------------------------------
 
--- canShoot(player, worldZ): nil edge means unreachable data, treat as pass.
 local function inReach(pos)
 	if not cfg.onlyInReach then
 		return true
@@ -155,11 +235,65 @@ local function reachEdgeZ()
 end
 
 ---------------------------------------------------------------------------
+-- shooting line
+---------------------------------------------------------------------------
+
+local function firstLine()
+	if not ScopeReach then
+		return nil, nil
+	end
+	local ok, pos, facing = pcall(function()
+		local lines = ScopeReach.lines()
+		local pad = lines and lines[1]
+		if not pad then
+			return nil, nil
+		end
+		return ScopeReach.lineOf(pad)
+	end)
+	if ok and typeof(pos) == "Vector3" then
+		if typeof(facing) ~= "Vector3" then
+			facing = Vector3.new(0, 0, 1)
+		end
+		return pos, facing
+	end
+	return nil, nil
+end
+
+-- Puts the character exactly where the game's own pad handler puts it
+-- (ScopeZone -> ScopeReach.lineOf -> Travel.stand).
+local function lineLock()
+	local pos, facing = firstLine()
+	if not pos then
+		return false, "no ScopeZone pad tagged"
+	end
+	local char = LocalPlayer.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	if not hrp then
+		return false, "no character"
+	end
+	local flatFacing = Vector3.new(facing.X, 0, facing.Z)
+	if flatFacing.Magnitude < 0.001 then
+		flatFacing = Vector3.new(0, 0, 1)
+	end
+	local target = CFrame.lookAt(pos, pos + flatFacing.Unit)
+	hrp.CFrame = target
+	return true, nil
+end
+
+local function onLine()
+	local pos = firstLine()
+	local char = LocalPlayer.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	if not pos or not hrp then
+		return false
+	end
+	return (hrp.Position - pos).Magnitude <= 8
+end
+
+---------------------------------------------------------------------------
 -- targets
 ---------------------------------------------------------------------------
 
--- Part list per model is cached weakly; animals respawn, so the cache dies
--- with the model instead of growing forever.
 local partCache = setmetatable({}, { __mode = "k" })
 
 local function bodyParts(model)
@@ -205,8 +339,6 @@ local function aimPoint(model)
 	return nil
 end
 
--- workspace.HerdView is created by Client_CaveWalkers; every animal model in
--- it carries the HerdId attribute the server keys on.
 local function herdModels()
 	local out = {}
 	local view = Workspace:FindFirstChild("HerdView")
@@ -221,34 +353,50 @@ local function herdModels()
 	return out
 end
 
+-- Returns target, reason. Reason is set when nothing was picked, so the
+-- caller can print something useful instead of failing silently.
 local function pickTarget()
+	local view = Workspace:FindFirstChild("HerdView")
+	if not view then
+		return nil, "no HerdView (not at the hunting ground)"
+	end
 	local models = herdModels()
 	if #models == 0 then
-		return nil
+		return nil, "HerdView empty (0 animals visible)"
 	end
+
 	local cam = Workspace.CurrentCamera
 	local origin = cam and cam.CFrame.Position or Vector3.zero
 
-	local chosen, chosenScore
+	local chosen, chosenDist
+	local blockedByReach = 0
 	for _, m in ipairs(models) do
 		local pos = aimPoint(m)
-		if pos and inReach(pos) then
-			local dist = (pos - origin).Magnitude
-			local score
-			if cfg.mode == "Random" then
-				score = math.random()
-			elseif cfg.mode == "Farthest" then
-				score = -dist
+		if pos then
+			if not inReach(pos) then
+				blockedByReach = blockedByReach + 1
 			else
-				score = dist
-			end
-			if not chosenScore or score > chosenScore then
-				chosen = { model = m, pos = pos, dist = dist }
-				chosenScore = score
+				local dist = (pos - origin).Magnitude
+				local better
+				if cfg.mode == "Nearest" then
+					better = not chosenDist or dist < chosenDist
+				elseif cfg.mode == "Random" then
+					better = math.random() < 0.5
+				else
+					better = not chosenDist or dist > chosenDist
+				end
+				if better then
+					chosen = { model = m, pos = pos, dist = dist }
+					chosenDist = dist
+				end
 			end
 		end
 	end
-	return chosen
+
+	if chosen then
+		return chosen, nil
+	end
+	return nil, ("all %d animals out of reach (edge %s)"):format(blockedByReach, tostring(reachEdgeZ()))
 end
 
 local function aimCamera(pos)
@@ -261,49 +409,38 @@ local function aimCamera(pos)
 	end)
 end
 
+local pending = nil
+
 local function shoot(t)
 	if not (HerdShoot and ShotTarget and ShotFx) then
-		return false
+		return false, "shot remotes missing: " .. table.concat(missingRequired, ",")
 	end
 	local herdId = t.model:GetAttribute("HerdId")
 	if herdId == nil then
-		return false
+		return false, "model lost its HerdId"
 	end
-	-- Same order the real client fires: fx, then target, then the herd claim.
+
+	-- The server only learns the zoom from ScopeUse (Client_ScopePower).
+	-- Max zoom = max reach, so report 1.0 before the shot.
+	if cfg.zoomHandshake and ScopeUse then
+		pcall(function()
+			ScopeUse:FireServer(1)
+		end)
+	end
+
 	ShotFx:FireServer(t.pos)
 	ShotTarget:FireServer(t.model, t.pos)
 	HerdShoot:FireServer(herdId, cfg.lucky)
+
 	stats.shots = stats.shots + 1
-	stats.lastTarget = ("%s @ %d studs"):format(tostring(t.model.Name), math.floor(t.dist + 0.5))
+	stats.lastTarget = t.model.Name
+	pending = { herdId = herdId, at = os.clock() }
 	return true
 end
 
 ---------------------------------------------------------------------------
 -- supports
 ---------------------------------------------------------------------------
-
-local function standOnLine()
-	local char = LocalPlayer.Character
-	local hrp = char and char:FindFirstChild("HumanoidRootPart")
-	if not hrp then
-		return
-	end
-	local ok, zones = pcall(function()
-		return CollectionService:GetTagged("ScopeZone")
-	end)
-	if not ok or type(zones) ~= "table" then
-		return
-	end
-	local zone = zones[1]
-	if not zone or not zone:IsA("BasePart") then
-		return
-	end
-	local target = zone.Position + Vector3.new(0, 3, 0)
-	if (hrp.Position - target).Magnitude < 6 then
-		return
-	end
-	hrp.CFrame = CFrame.new(target)
-end
 
 local function gunList()
 	if not GunShop or not GunShop.ById then
@@ -346,8 +483,6 @@ local function money()
 	return tonumber(LocalPlayer:GetAttribute("Money")) or 0
 end
 
--- Buys the cheapest gun that is not owned yet and is already affordable.
--- The server owns the money check; this only decides what to ask for.
 local function tryBuyGun()
 	if not GunShopBuy then
 		return nil
@@ -378,16 +513,22 @@ local function tryEquipBest()
 	if not owned then
 		return nil
 	end
+	if GunShop.best then
+		local ok, gun = pcall(GunShop.best, LocalPlayer)
+		if ok and type(gun) == "table" and gun.Id then
+			if LocalPlayer:GetAttribute("GunId") ~= gun.Id then
+				GunShopEquip:FireServer(gun.Id)
+			end
+			return gun.Name
+		end
+	end
 	local best
 	for _, gun in ipairs(gunList()) do
 		if owned[gun.Id] and (not best or (gun.Order or 0) > (best.Order or 0)) then
 			best = gun
 		end
 	end
-	if not best then
-		return nil
-	end
-	if LocalPlayer:GetAttribute("GunId") == best.Id then
+	if not best or LocalPlayer:GetAttribute("GunId") == best.Id then
 		return nil
 	end
 	GunShopEquip:FireServer(best.Id)
@@ -395,20 +536,26 @@ local function tryEquipBest()
 end
 
 ---------------------------------------------------------------------------
--- live state
+-- events
 ---------------------------------------------------------------------------
 
--- HerdRefused(herdId, reason): "Far" is swallowed by the real client too.
 if HerdRefused then
-	HerdRefused.OnClientEvent:Connect(function(_, reason)
+	HerdRefused.OnClientEvent:Connect(function(herdId, reason)
 		stats.refused = stats.refused + 1
 		stats.lastReason = tostring(reason)
+		local mine = pending and pending.herdId == herdId
+		if mine then
+			pending = nil
+		end
+		log("REFUSED %s%s", tostring(reason), mine and " (this shot)" or "")
 	end)
 end
 
 if CatchAnnounce then
-	CatchAnnounce.OnClientEvent:Connect(function()
+	CatchAnnounce.OnClientEvent:Connect(function(...)
 		stats.caught = stats.caught + 1
+		pending = nil
+		log("CAUGHT (%d total)", stats.caught)
 	end)
 end
 
@@ -416,11 +563,11 @@ end
 -- UI
 ---------------------------------------------------------------------------
 
-local uiStatus -- set by whichever UI loaded
+local uiStatus
 local function statusLine()
 	local edge = reachEdgeZ()
 	local herd = #herdModels()
-	local edgeText = edge and ("reach Z < " .. tostring(math.floor(edge))) or "reach: ?"
+	local edgeText = edge and ("reachZ " .. tostring(math.floor(edge))) or "reachZ ?"
 	return ("%s | herd %d | shots %d | caught %d | refused %d (%s)")
 		:format(edgeText, herd, stats.shots, stats.caught, stats.refused, stats.lastReason)
 end
@@ -433,7 +580,7 @@ if okUi and Rayfield then
 	local Window = Rayfield:CreateWindow({
 		Name = "Snipe For Animals",
 		LoadingTitle = "Snipe For Animals",
-		LoadingSubtitle = "auto snipe",
+		LoadingSubtitle = "auto snipe v2",
 		ConfigurationSaving = {
 			Enabled = true,
 			FolderName = "SnipeForAnimals",
@@ -452,6 +599,9 @@ if okUi and Rayfield then
 		Flag = "AutoSnipe",
 		Callback = function(v)
 			cfg.autoSnipe = v
+			if v then
+				log("auto snipe ON (%s, %.2fs)", cfg.mode, cfg.delay)
+			end
 		end,
 	})
 
@@ -481,11 +631,29 @@ if okUi and Rayfield then
 	})
 
 	main:CreateToggle({
-		Name = "Only In Reach (server-safe)",
+		Name = "Only In Reach",
 		CurrentValue = cfg.onlyInReach,
 		Flag = "OnlyInReach",
 		Callback = function(v)
 			cfg.onlyInReach = v
+		end,
+	})
+
+	main:CreateToggle({
+		Name = "Line Lock (stand on pad)",
+		CurrentValue = cfg.lineLock,
+		Flag = "LineLock",
+		Callback = function(v)
+			cfg.lineLock = v
+		end,
+	})
+
+	main:CreateToggle({
+		Name = "Zoom Handshake (ScopeUse 1.0)",
+		CurrentValue = cfg.zoomHandshake,
+		Flag = "ZoomHandshake",
+		Callback = function(v)
+			cfg.zoomHandshake = v
 		end,
 	})
 
@@ -498,31 +666,52 @@ if okUi and Rayfield then
 		end,
 	})
 
-	main:CreateToggle({
-		Name = "Stand On Shooting Line",
-		CurrentValue = cfg.standOnLine,
-		Flag = "StandOnLine",
-		Callback = function(v)
-			cfg.standOnLine = v
-		end,
-	})
-
 	main:CreateButton({
-		Name = "Shoot Once",
+		Name = "Test Shot (reads refusal)",
 		Callback = function()
-			local t = pickTarget()
+			local t, why = pickTarget()
 			if not t then
-				Rayfield:Notify({ Title = "Snipe", Content = "No animal in HerdView", Duration = 3 })
+				log("test: %s", tostring(why))
 				return
 			end
 			if cfg.aimCamera then
 				aimCamera(t.pos)
 			end
-			shoot(t)
+			local ok, err = shoot(t)
+			if ok then
+				log("test: fired at %s, %.0f studs, z %.1f", t.model.Name, t.dist, t.pos.Z)
+			else
+				log("test: %s", tostring(err))
+			end
+		end,
+	})
+
+	main:CreateButton({
+		Name = "Snap To Line",
+		Callback = function()
+			local ok, err = lineLock()
+			log(ok and "line lock: moved to pad" or ("line lock: " .. tostring(err)))
+		end,
+	})
+
+	main:CreateButton({
+		Name = "Report",
+		Callback = function()
+			log(
+				"%s | onLine %s | pending %s",
+				statusLine(),
+				tostring(onLine()),
+				tostring(pending ~= nil)
+			)
 		end,
 	})
 
 	local status = main:CreateParagraph({ Title = "Status", Content = statusLine() })
+	uiStatus = function()
+		pcall(function()
+			status:Set({ Title = "Status", Content = statusLine() })
+		end)
+	end
 
 	extras:CreateToggle({
 		Name = "Lucky Snipe",
@@ -585,54 +774,41 @@ if okUi and Rayfield then
 		Name = "Buy Next Gun Now",
 		Callback = function()
 			local name = tryBuyGun()
-			Rayfield:Notify({
-				Title = "Gun Shop",
-				Content = name and ("Requested: " .. name) or "Nothing affordable / nothing left",
-				Duration = 3,
-			})
+			log(name and ("buy: requested " .. name) or "buy: nothing affordable")
 		end,
 	})
-
-	uiStatus = function()
-		pcall(function()
-			status:Set({ Title = "Status", Content = statusLine() })
-		end)
-	end
 else
-	-- Rayfield failed to load (no HttpGet, blocked menu host). Minimal panel
-	-- so the script still works on a bare executor.
-	warn("[Snipe] Rayfield failed to load - using the fallback panel")
+	warn("[Snipe] Rayfield failed to load - fallback panel")
 
 	local gui = Instance.new("ScreenGui")
 	gui.Name = "SnipeFallback"
 	gui.ResetOnSpawn = false
-	gui.DisplayOrder = 999
+	gui.DisplayOrder = 950
 	gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
 
 	local frame = Instance.new("Frame")
 	frame.Size = UDim2.fromOffset(260, 250)
-	frame.Position = UDim2.fromOffset(24, 120)
+	frame.Position = UDim2.fromOffset(24, 180)
 	frame.BackgroundColor3 = Color3.fromRGB(22, 22, 26)
 	frame.BorderSizePixel = 0
 	frame.Active = true
 	frame.Draggable = true
 	frame.Parent = gui
 
-	local label = Instance.new("TextLabel")
-	label.Size = UDim2.new(1, -16, 0, 52)
-	label.Position = UDim2.fromOffset(8, 8)
-	label.BackgroundTransparency = 1
-	label.Font = Enum.Font.Code
-	label.TextSize = 12
-	label.TextColor3 = Color3.fromRGB(200, 200, 210)
-	label.TextXAlignment = Enum.TextXAlignment.Left
-	label.TextYAlignment = Enum.TextYAlignment.Top
-	label.Text = "Snipe For Animals"
-	label.Parent = frame
+	local title = Instance.new("TextLabel")
+	title.Size = UDim2.new(1, -16, 0, 24)
+	title.Position = UDim2.fromOffset(8, 6)
+	title.BackgroundTransparency = 1
+	title.Font = Enum.Font.Code
+	title.TextSize = 13
+	title.TextColor3 = Color3.fromRGB(235, 235, 240)
+	title.TextXAlignment = Enum.TextXAlignment.Left
+	title.Text = "Snipe For Animals v2"
+	title.Parent = frame
 
 	local statusLabel = Instance.new("TextLabel")
 	statusLabel.Size = UDim2.new(1, -16, 0, 44)
-	statusLabel.Position = UDim2.fromOffset(8, 62)
+	statusLabel.Position = UDim2.fromOffset(8, 34)
 	statusLabel.BackgroundTransparency = 1
 	statusLabel.Font = Enum.Font.Code
 	statusLabel.TextSize = 11
@@ -650,7 +826,7 @@ else
 		b.BackgroundColor3 = Color3.fromRGB(45, 45, 52)
 		b.BorderSizePixel = 0
 		b.Font = Enum.Font.Code
-		b.TextSize = 13
+		b.TextSize = 12
 		b.TextColor3 = Color3.fromRGB(235, 235, 240)
 		b.Text = text
 		b.Parent = frame
@@ -658,32 +834,44 @@ else
 		return b
 	end
 
-	local snipe = button("Snipe: OFF", 8, 112, function()
+	local snipe = button("Snipe: OFF", 8, 84, function()
 		cfg.autoSnipe = not cfg.autoSnipe
 		snipe.Text = cfg.autoSnipe and "Snipe: ON" or "Snipe: OFF"
+		log("auto snipe %s", cfg.autoSnipe and "ON" or "OFF")
 	end)
-	local reachBtn = button("Reach Lock: ON", 132, 112, function()
+	local lineBtn = button("Line: ON", 132, 84, function()
+		cfg.lineLock = not cfg.lineLock
+		lineBtn.Text = cfg.lineLock and "Line: ON" or "Line: OFF"
+	end)
+	local reachBtn = button("Reach: ON", 8, 122, function()
 		cfg.onlyInReach = not cfg.onlyInReach
-		reachBtn.Text = cfg.onlyInReach and "Reach Lock: ON" or "Reach Lock: OFF"
+		reachBtn.Text = cfg.onlyInReach and "Reach: ON" or "Reach: OFF"
 	end)
-	local luckyBtn = button("Lucky: OFF", 8, 152, function()
+	local luckyBtn = button("Lucky: OFF", 132, 122, function()
 		cfg.lucky = not cfg.lucky
 		luckyBtn.Text = cfg.lucky and "Lucky: ON" or "Lucky: OFF"
 		if LuckySnipeSwitch then
 			LuckySnipeSwitch:FireServer(cfg.lucky)
 		end
 	end)
-	local buyBtn = button("Auto Buy: OFF", 132, 152, function()
-		cfg.autoBuyGun = not cfg.autoBuyGun
-		buyBtn.Text = cfg.autoBuyGun and "Auto Buy: ON" or "Auto Buy: OFF"
-	end)
-	button("Shoot Once", 8, 192, function()
-		local t = pickTarget()
-		if t then
-			shoot(t)
+	button("Test Shot", 8, 160, function()
+		local t, why = pickTarget()
+		if not t then
+			log("test: %s", tostring(why))
+			return
 		end
+		local ok, err = shoot(t)
+		log(ok and ("test: fired %s"):format(t.model.Name) or ("test: " .. tostring(err)))
 	end)
-	button("Free Chest", 132, 192, function()
+	button("Snap Line", 132, 160, function()
+		local ok, err = lineLock()
+		log(ok and "line lock: moved" or ("line lock: " .. tostring(err)))
+	end)
+	button("Buy Gun", 8, 198, function()
+		local name = tryBuyGun()
+		log(name and ("buy: " .. name) or "buy: nothing affordable")
+	end)
+	button("Free Chest", 132, 198, function()
 		if FreeChestClaim then
 			FreeChestClaim:FireServer()
 		end
@@ -706,24 +894,35 @@ local lastAfk = 0
 local lastBuy = 0
 local lastEquip = 0
 local lastStatus = 0
+local lastEmptyLog = 0
+local lastOffLine = 0
 
 RunService.Heartbeat:Connect(function()
 	local now = os.clock()
 
+	if cfg.lineLock and now - lastLine >= 3 then
+		lastLine = now
+		if not onLine() then
+			local ok = lineLock()
+			if ok and now - lastOffLine >= 12 then
+				lastOffLine = now
+				log("line lock: moved to the shooting pad")
+			end
+		end
+	end
+
 	if cfg.autoSnipe and now - lastShot >= cfg.delay then
-		local t = pickTarget()
+		local t, why = pickTarget()
 		if t then
 			lastShot = now
 			if cfg.aimCamera then
 				aimCamera(t.pos)
 			end
 			shoot(t)
+		elseif now - lastEmptyLog >= 8 then
+			lastEmptyLog = now
+			log("no shot: %s", tostring(why))
 		end
-	end
-
-	if cfg.standOnLine and now - lastLine >= 2 then
-		lastLine = now
-		pcall(standOnLine)
 	end
 
 	if cfg.freeChest and FreeChestClaim and now - lastChest >= 2 then
@@ -765,5 +964,22 @@ RunService.Heartbeat:Connect(function()
 	end
 end)
 
-print(("[Snipe] loaded - delay %.2fs, %d animals in HerdView, reach %s")
-	:format(cfg.delay, #herdModels(), tostring(reachEdgeZ())))
+---------------------------------------------------------------------------
+-- boot report
+---------------------------------------------------------------------------
+
+local gunId = LocalPlayer:GetAttribute("GunId")
+local linePos = firstLine()
+log("loaded: gun %s, delay %.2fs", tostring(gunId), cfg.delay)
+log("reachZ %s | line %s | herd %d | onLine %s", tostring(reachEdgeZ()),
+	linePos and "yes" or "NO", #herdModels(), tostring(onLine()))
+
+if #missingRequired > 0 then
+	log("MISSING REMOTES: %s", table.concat(missingRequired, ", "))
+end
+if not ScopeReach then
+	log("ScopeReach module missing - reach lock is a no-op")
+end
+if not GunVisuals then
+	log("GunVisuals module missing - zoom handshake still sent")
+end
