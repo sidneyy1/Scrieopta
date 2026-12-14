@@ -40,6 +40,11 @@ local GAMES = {
 		universeId = 10774764208,
 		file = "Anime Pixel Legends/main.lua",
 	},
+	[134649509355224] = { -- Snipe For Animals (Marde Studios) - UniverseId 10776692342
+		name = "Snipe For Animals",
+		universeId = 10776692342,
+		file = "Snipe For Animals/snipe_auto.lua",
+	},
 	-- Example for the next game:
 	-- [1234567890] = {
 	-- 	name = "Some Other Game",

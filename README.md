@@ -8,6 +8,16 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/Rigu3l/Scrieopta/main
 
 ## Games
 
+### Snipe For Animals
+
+See [`Snipe For Animals/`](Snipe%20For%20Animals/) — auto snipe / auto catch (farthest, nearest or random target, reach-locked), stand-on-line, lucky snipe, auto buy + equip gun, free chest, farm upgrade, AFK boost.
+
+Direct loadstring (no router):
+
+```lua
+loadstring(game:HttpGet("https://raw.githubusercontent.com/sidneyy1/Scrieopta/main/Snipe%20For%20Animals/snipe_auto.lua"))()
+```
+
 ### Saber Simulator
 
 See [`Saber Simulator/`](Saber%20Simulator/) — Auto-Swing + Auto-Sell + Auto-Buy Saber + Auto-Buy DNA for Saber Simulator.
