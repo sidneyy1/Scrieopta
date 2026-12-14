@@ -14,10 +14,11 @@
 
 	Unload button removes the UI and stops every loop.
 
-	Inventory tab: Auto Equip Best and Auto Sell. Both use the EggAction remote:
+	Inventory tab: Auto Equip Best Pet and Auto Sell. Both use the EggAction remote:
 		EggAction:FireServer("EquipBest")
 		EggAction:FireServer("SellAll")
-	These two calls were caught in RemoteSpy on the live game.
+	"EquipBest" is the same call the game's own EQUIP BEST button sends
+	(Pets menu -> Inventory.send("EquipBest")). It equips the best pets.
 ]]
 
 local Players = game:GetService("Players")
@@ -32,8 +33,8 @@ local LocalPlayer = Players.LocalPlayer
 -- The loading screen shows these, so a re-run proves the new file loaded.
 ---------------------------------------------------------------------------
 
-local BUILD = "2026-12-14"
-local CHANGES = "Equip Best + Sell All now use EggAction (RemoteSpy) - auto shoot logs each shot - Unload at top of Session"
+local BUILD = "2026-12-14b"
+local CHANGES = "Auto Equip Best Pet is a clear toggle in Inventory - it sends EggAction EquipBest, the same call the Pets menu uses - Auto Sell sends EggAction SellAll - game replies print in the console"
 
 -- Re-execution guard: one window per session.
 local shared = getgenv and getgenv() or _G
@@ -72,7 +73,6 @@ local Creatures = tryRequire(Shared, "Creatures")
 local Herd = tryRequire(Shared, "Herd")
 local ScopeReach = tryRequire(Shared, "ScopeReach")
 local AnimalIndex = tryRequire(Shared, "AnimalIndex")
-local GunShop = tryRequire(Shared, "GunShop")
 
 local ShotFx = Remotes:FindFirstChild("ShotFx")
 local ShotTarget = Remotes:FindFirstChild("ShotTarget")
@@ -627,23 +627,36 @@ local function statusText()
 end
 
 ---------------------------------------------------------------------------
--- inventory: equip best gun + sell
+-- inventory: equip best pet + sell
 ---------------------------------------------------------------------------
 
--- Verified in RemoteSpy on the live game:
---   ReplicatedStorage.Remotes.EggAction:FireServer("EquipBest")
---   ReplicatedStorage.Remotes.EggAction:FireServer("SellAll")
--- One remote does both jobs. The first argument picks the action.
+-- The game's Pets menu (Client_PetsHud) wires its EQUIP BEST button like this:
+--   Inventory.send("EquipBest")  ->  EggAction:FireServer("EquipBest")
+-- The same remote also sells:
+--   Inventory.send("SellAll")    ->  EggAction:FireServer("SellAll")
+-- So the client only sends the action name. The server picks the pets.
 local EggAction = Remotes:FindFirstChild("EggAction")
+local EggResult = Remotes:FindFirstChild("EggResult")
 
-if EggAction then
-	print("[Snipe] EggAction found - equip best and sell are ready")
-else
-	warn("[Snipe] EggAction remote missing - equip best and sell will not work")
+-- EggResult is the server's answer to an action. Print the answer for 5s after
+-- an equip or a sell, so a failure is visible in the console.
+local expectResultUntil = 0
+
+if EggResult then
+	track(EggResult.OnClientEvent:Connect(function(ok, text)
+		if os.clock() <= expectResultUntil then
+			print(("[Snipe] game said: ok=%s text=%s"):format(tostring(ok), tostring(text)))
+		end
+	end))
 end
 
--- Equips the strongest gun the player owns. The server chooses the gun, so the
--- client only sends the action name. GunShop.best is used for the label only.
+if EggAction then
+	print("[Snipe] EggAction found - equip best pet and sell are ready")
+else
+	warn("[Snipe] EggAction remote missing - equip best pet and sell will not work")
+end
+
+-- Equips the best pets the player owns. The server chooses them.
 local function equipBest()
 	if not EggAction then
 		return false, "EggAction remote missing"
@@ -654,15 +667,10 @@ local function equipBest()
 	if not ok then
 		return false, "equip call failed: " .. tostring(err)
 	end
-	local name = "EquipBest"
-	if GunShop and GunShop.best then
-		local okBest, gun = pcall(GunShop.best, LocalPlayer)
-		if okBest and type(gun) == "table" and gun.Name then
-			name = tostring(gun.Name)
-		end
-	end
-	stats.lastEquip = name
-	return true, name
+	expectResultUntil = os.clock() + 5
+	stats.lastEquip = os.date("%H:%M:%S")
+	print("[Snipe] equip best pet sent")
+	return true, "equip best pet sent"
 end
 
 -- Sells every animal the server will take.
@@ -676,7 +684,9 @@ local function sellNow()
 	if not ok then
 		return false, "sell call failed: " .. tostring(err)
 	end
+	expectResultUntil = os.clock() + 5
 	stats.sells = stats.sells + 1
+	print("[Snipe] sell all sent")
 	return true, "SellAll sent"
 end
 
@@ -879,26 +889,29 @@ sessionTab:CreateButton({
 
 print("[Snipe] Session tab: Unload UI button added")
 
-invTab:CreateSection("Equip best gun")
+invTab:CreateSection("Pets")
+
+textBox(invTab, "Auto Equip Best Pet", "Sends EggAction:FireServer(\"EquipBest\"). This is the same call the game's EQUIP BEST button in the Pets menu sends. Turn the toggle on and it repeats every 5 seconds.")
 
 invTab:CreateToggle({
-	Name = "Auto Equip Best",
+	Name = "Auto Equip Best Pet",
 	CurrentValue = false,
 	Flag = "AutoEquip",
 	Callback = function(value)
 		cfg.autoEquip = value
+		lastEquip = 0
 		if value then
 			local ok, name = equipBest()
-			notify("Auto Equip Best", tostring(name))
+			notify("Auto Equip Best Pet", tostring(name))
 		end
 	end,
 })
 
 invTab:CreateButton({
-	Name = "Equip best now",
+	Name = "Equip best pet now",
 	Callback = function()
 		local ok, name = equipBest()
-		notify("Equip best", tostring(name))
+		notify("Equip best pet", tostring(name))
 	end,
 })
 
@@ -1020,7 +1033,7 @@ track(RunService.Heartbeat:Connect(function()
 		end
 	end
 
-	if cfg.autoEquip and now - lastEquip >= 3 then
+	if cfg.autoEquip and now - lastEquip >= 5 then
 		lastEquip = now
 		pcall(equipBest)
 	end
