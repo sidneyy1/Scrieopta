@@ -58,8 +58,8 @@ local LocalPlayer = Players.LocalPlayer
 -- The loading screen shows these, so a re-run proves the new file loaded.
 ---------------------------------------------------------------------------
 
-local BUILD = "2026-12-15e"
-local CHANGES = "Gone fix: targets stay in the stages you can actually shoot into at your zoom, like manual shooting; leftover windows from earlier runs are cleared so tabs cannot look blank"
+local BUILD = "2026-12-15f"
+local CHANGES = "Shot sequence now mirrors the game's counter exactly (syncs on manual shots); UI elements that fail on this executor no longer blank tabs"
 
 -- Re-execution guard: one window per session.
 local shared = getgenv and getgenv() or _G
@@ -694,12 +694,38 @@ end
 -- The game counts animal shots per session and sends the count as
 -- HerdShoot's third argument (Client_Hunt fire(): seq = seq + 1, then
 -- HerdShoot:FireServer(herdId, luckyOn, seq)). Since the 2026-12-15
--- update the server refuses shots that arrive without it. The counter
--- starts high on purpose: manual shots earlier in the session advance
--- the server's count, and a script counter starting at 1 then sits
--- behind it and every shot is refused ("Gone"). A high base stays ahead
--- of any manual count.
-local shotSeq = 100000
+-- update the server refuses shots that arrive without it, and the
+-- refusal is "Gone" when the number is not the exact next one: a
+-- counter starting at 100000 was refused every time, and so was one
+-- starting at 1 after manual shots had advanced the game's count.
+-- So this counter mirrors the game's exactly: it starts at 0 and a
+-- namecall hook adopts the game's number whenever a manual shot fires.
+local shotSeq = 0
+
+pcall(function()
+	if type(hookmetamethod) ~= "function" or type(getnamecallmethod) ~= "function" then
+		return
+	end
+	local function wrap(fn)
+		if type(newcclosure) == "function" then
+			local ok, wrapped = pcall(newcclosure, fn)
+			if ok then
+				return wrapped
+			end
+		end
+		return fn
+	end
+	local original
+	original = hookmetamethod(game, "__namecall", wrap(function(self, ...)
+		if not dead and self == HerdShoot and getnamecallmethod() == "FireServer" then
+			local _, _, seq = ...
+			if type(seq) == "number" and seq > shotSeq then
+				shotSeq = seq
+			end
+		end
+		return original(self, ...)
+	end))
+end)
 
 local function shoot(target)
 	if not resolveShotRemotes() then
@@ -735,7 +761,11 @@ local function shoot(target)
 	end
 
 	stats.shots = stats.shots + 1
-	stats.lastTarget = ("%s [%s]"):format(target.name or target.model.Name, target.tier or "?")
+	stats.lastTarget = ("%s [%s] st%s"):format(
+		target.name or target.model.Name,
+		target.tier or "?",
+		tostring(stageNumberAt(target.pos and target.pos.Z) or "?")
+	)
 	return true
 end
 
@@ -869,7 +899,7 @@ local function statusText()
 			herdNote = " (HerdView empty)"
 		end
 	end
-	return ("herd %d%s | rarest here %d | reachZ %s | biome %s\nauto %s %.2fs | shots %d | caught %d | refused %d | last %s\nremotes %s | seq %d | reason: %s"):format(
+	return ("herd %d%s | rarest here %d | reachZ %s | biome %s\nauto %s %.2fs | shots %d | caught %d | refused %d | last %s\nremotes %s | seq %d | zoom %s | reason: %s"):format(
 		#models,
 		herdNote,
 		rares,
@@ -883,6 +913,7 @@ local function statusText()
 		stats.lastTarget,
 		#missing == 0 and "ok" or ("missing " .. table.concat(missing, ", ")),
 		shotSeq,
+		tostring(LocalPlayer:GetAttribute("ScopeZoom") or "unset"),
 		tostring(stats.lastReason)
 	)
 end
@@ -1379,6 +1410,44 @@ local trainTab = Window:CreateTab("Training", 4483362458)
 local upTab = Window:CreateTab("Upgrades", 4483362458)
 local sessionTab = Window:CreateTab("Session", 4483362458)
 
+-- On this executor some element creations throw "The current thread
+-- cannot access 'Instance' (lacking capability Plugin)" - sections and
+-- paragraphs first, which blanked every tab after Auto Shoot. Guard
+-- every element creator so a failing element type degrades to a missing
+-- decoration instead of a blank tab, and count the failures to report.
+local elementFailures = 0
+local firstElementError = nil
+local function guardTab(tab)
+	for _, method in ipairs({
+		"CreateSection", "CreateDivider", "CreateLabel", "CreateParagraph",
+		"CreateInput", "CreateButton", "CreateDropdown", "CreateSlider",
+		"CreateToggle", "CreateKeybind", "CreateColorPicker",
+	}) do
+		local original = tab[method]
+		if type(original) == "function" then
+			tab[method] = function(self, ...)
+				local ok, result = pcall(original, self, ...)
+				if not ok then
+					elementFailures = elementFailures + 1
+					if not firstElementError then
+						firstElementError = method .. ": " .. tostring(result)
+					end
+					return { Set = function() end, Refresh = function() end }
+				end
+				return result
+			end
+		end
+	end
+	return tab
+end
+
+guardTab(shootTab)
+guardTab(watchTab)
+guardTab(invTab)
+guardTab(trainTab)
+guardTab(upTab)
+guardTab(sessionTab)
+
 -- Paragraph boxes are not in every Rayfield build. Try a paragraph first,
 -- then a label. A failed box must not stop the script.
 local function textBox(tab, title, content)
@@ -1817,11 +1886,21 @@ sessionTab:CreateButton({
 textBox(sessionTab, "About unload", "Unload UI closes the window and stops every loop. Run the router again to load it back.")
 end)
 
-if #buildErrors > 0 then
+if #buildErrors > 0 or elementFailures > 0 then
+	local lines = {}
+	for _, line in ipairs(buildErrors) do
+		lines[#lines + 1] = line
+	end
+	if elementFailures > 0 then
+		lines[#lines + 1] = ("%d UI elements failed (first: %s) - tabs built without them"):format(
+			elementFailures,
+			tostring(firstElementError)
+		)
+	end
 	pcall(function()
 		Rayfield:Notify({
-			Title = "Some tabs failed to build",
-			Content = table.concat(buildErrors, "\n"),
+			Title = "Some UI failed to build",
+			Content = table.concat(lines, "\n"),
 			Duration = 15,
 			Image = 4483362458,
 		})
