@@ -13,6 +13,11 @@
 	"Commons" = the bottom tier of that same biome.
 	Biome:   only animals in the best biome that is in reach are shot.
 
+	The Auto Shoot tab status shows herd / shots / caught / refused and the
+	last reason (waiting reason or the server's HerdRefused reason) on
+	screen, so a game update that breaks shooting says why without a
+	console. Shot remotes re-resolve if they replicate late.
+
 	Unload button removes the UI and stops every loop.
 
 	Inventory tab: Auto Equip Best Pet and Auto Sell. Both use the EggAction remote:
@@ -49,8 +54,8 @@ local LocalPlayer = Players.LocalPlayer
 -- The loading screen shows these, so a re-run proves the new file loaded.
 ---------------------------------------------------------------------------
 
-local BUILD = "2026-12-14e"
-local CHANGES = "New Upgrades tab: auto upgrade the training area, auto buy the next gun, auto upgrade the base - Auto 2x stays in Training - Auto Shoot stays in the best biome you can reach"
+local BUILD = "2026-12-15a"
+local CHANGES = "Shoot diagnostics on screen: the Auto Shoot tab now shows herd / shots / refused / reason live, shot remotes re-resolve if they load late, herd scan covers nested models - the game updated this morning, so the reason line says exactly what broke"
 
 -- Re-execution guard: one window per session.
 local shared = getgenv and getgenv() or _G
@@ -103,9 +108,41 @@ local CatchAnnounce = Remotes:FindFirstChild("CatchAnnounce")
 
 local AfkBoost = Remotes:FindFirstChild("AfkBoost")
 
-local canFire = ShotFx ~= nil and ShotTarget ~= nil and HerdShoot ~= nil
-if not canFire then
-	warn("[Snipe] shot remotes missing (ShotFx / ShotTarget / HerdShoot)")
+-- The shot remotes are re-resolved on demand: if they replicate late (or a
+-- game update moves them), a load-time miss must not disable shooting for
+-- the whole session.
+local function resolveShotRemotes()
+	if not ShotFx then
+		ShotFx = Remotes:FindFirstChild("ShotFx")
+	end
+	if not ShotTarget then
+		ShotTarget = Remotes:FindFirstChild("ShotTarget")
+	end
+	if not HerdShoot then
+		HerdShoot = Remotes:FindFirstChild("HerdShoot")
+	end
+	if not ScopeUse then
+		ScopeUse = Remotes:FindFirstChild("ScopeUse")
+	end
+	return ShotFx ~= nil and ShotTarget ~= nil and HerdShoot ~= nil
+end
+
+local function missingShotRemotes()
+	local missing = {}
+	if not ShotFx then
+		missing[#missing + 1] = "ShotFx"
+	end
+	if not ShotTarget then
+		missing[#missing + 1] = "ShotTarget"
+	end
+	if not HerdShoot then
+		missing[#missing + 1] = "HerdShoot"
+	end
+	return missing
+end
+
+if not resolveShotRemotes() then
+	warn("[Snipe] shot remotes missing at load (ShotFx / ShotTarget / HerdShoot) - will keep looking")
 end
 
 if AfkBoost then
@@ -301,6 +338,7 @@ end
 
 local notify = function() end
 local refreshStatus = function() end
+local shootStatus = nil -- Auto Shoot tab status box, assigned in the UI section
 
 -- Loop timers. They are declared before the UI, so a toggle callback can
 -- reset one and the running loop sees the new value.
@@ -329,7 +367,31 @@ local function herdModels()
 			out[#out + 1] = model
 		end
 	end
+	if #out == 0 then
+		-- Update-proofing: the animals may be nested under folders now.
+		for _, model in ipairs(view:GetDescendants()) do
+			if model:IsA("Model") and model:GetAttribute("HerdId") ~= nil then
+				out[#out + 1] = model
+			end
+		end
+	end
 	return out
+end
+
+-- How many models HerdView holds at all, HerdId or not. Herd 0 with models
+-- present means the HerdId attribute changed in an update.
+local function herdViewModelCount()
+	local view = Workspace:FindFirstChild("HerdView")
+	if not view then
+		return -1
+	end
+	local count = 0
+	for _, model in ipairs(view:GetDescendants()) do
+		if model:IsA("Model") then
+			count = count + 1
+		end
+	end
+	return count
 end
 
 local partCache = setmetatable({}, { __mode = "k" })
@@ -572,8 +634,8 @@ end
 ---------------------------------------------------------------------------
 
 local function shoot(target)
-	if not canFire then
-		return false, "shot remotes missing"
+	if not resolveShotRemotes() then
+		return false, "shot remotes missing: " .. table.concat(missingShotRemotes(), ", ")
 	end
 	local herdId = target.model:GetAttribute("HerdId")
 	if herdId == nil then
@@ -719,8 +781,21 @@ local function statusText()
 			rares = rares + 1
 		end
 	end
-	return ("herd %d | rarest here %d | reachZ %s | biome %s | auto %s %.2fs | shots %d | caught %d | refused %d | last %s"):format(
+	local missing = missingShotRemotes()
+	local herdNote = ""
+	if #models == 0 then
+		local total = herdViewModelCount()
+		if total < 0 then
+			herdNote = " (no HerdView)"
+		elseif total > 0 then
+			herdNote = (" (%d models, none with HerdId)"):format(total)
+		else
+			herdNote = " (HerdView empty)"
+		end
+	end
+	return ("herd %d%s | rarest here %d | reachZ %s | biome %s\nauto %s %.2fs | shots %d | caught %d | refused %d | last %s\nremotes %s | reason: %s"):format(
 		#models,
+		herdNote,
 		rares,
 		edge and tostring(math.floor(edge)) or "?",
 		tostring(stats.biome),
@@ -729,7 +804,9 @@ local function statusText()
 		stats.shots,
 		stats.caught,
 		stats.refused,
-		stats.lastTarget
+		stats.lastTarget,
+		#missing == 0 and "ok" or ("missing " .. table.concat(missing, ", ")),
+		tostring(stats.lastReason)
 	)
 end
 
@@ -1239,15 +1316,35 @@ shootTab:CreateToggle({
 shootTab:CreateButton({
 	Name = "Shoot once (test)",
 	Callback = function()
-		local target, reason = pickTarget()
+		local okPick, target, reason = pcall(pickTarget)
+		if not okPick then
+			stats.lastReason = "pick error: " .. tostring(target)
+			notify("No shot", stats.lastReason)
+			return
+		end
 		if not target then
+			stats.lastReason = tostring(reason)
 			notify("No shot", tostring(reason))
 			return
 		end
+		local refusedBefore = stats.refused
 		local ok, err = shoot(target)
+		if not ok then
+			stats.lastReason = tostring(err)
+		end
 		notify("Shot", ok and (target.name .. " [" .. tostring(target.tier) .. "]") or tostring(err))
+		if ok then
+			-- The server's refusal arrives a beat later; surface it on screen.
+			task.delay(0.8, function()
+				if stats.refused > refusedBefore then
+					notify("Refused", tostring(stats.lastReason))
+				end
+			end)
+		end
 	end,
 })
+
+shootStatus = textBox(shootTab, "Shoot status", statusText())
 
 watchTab:CreateSection("Rare spawns")
 
@@ -1493,6 +1590,11 @@ refreshStatus = function()
 	pcall(function()
 		statusParagraph:Set({ Title = "Status", Content = statusText() })
 	end)
+	if shootStatus then
+		pcall(function()
+			shootStatus:Set({ Title = "Shoot status", Content = statusText() })
+		end)
+	end
 	pcall(function()
 		trainStatus:Set({ Title = "Training status", Content = trainingText() })
 	end)
@@ -1547,7 +1649,11 @@ track(RunService.Heartbeat:Connect(function()
 	end
 	if cfg.autoShoot and now - lastShot >= delay then
 		lastShot = now
-		local target, reason = pickTarget()
+		local okPick, target, reason = pcall(pickTarget)
+		if not okPick then
+			reason = "pick error: " .. tostring(target)
+			target = nil
+		end
 		if target then
 			local ok, err = shoot(target)
 			if ok then
