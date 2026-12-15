@@ -58,8 +58,8 @@ local LocalPlayer = Players.LocalPlayer
 -- The loading screen shows these, so a re-run proves the new file loaded.
 ---------------------------------------------------------------------------
 
-local BUILD = "2026-12-15c"
-local CHANGES = "Gone fix: shot sequence counter starts high so manual shots cannot leave it behind the server count, and animal shots mirror the game exactly (ShotFx + HerdShoot, no ShotTarget)"
+local BUILD = "2026-12-15d"
+local CHANGES = "Each tab builds on its own now: one tab failing cannot blank the rest or stop the loops, and any build failure is shown on screen"
 
 -- Re-execution guard: one window per session.
 local shared = getgenv and getgenv() or _G
@@ -1260,6 +1260,20 @@ local function textBox(tab, title, content)
 	return { Set = function() end }
 end
 
+-- Each tab's content builds inside its own pcall: one tab failing must not
+-- blank the rest or stop the loops, and the failure is reported on screen
+-- (no console on mobile).
+local trainStatus, upgradeStatus, statusParagraph
+local buildErrors = {}
+local function buildTab(name, build)
+	local ok, err = pcall(build)
+	if not ok then
+		buildErrors[#buildErrors + 1] = name .. ": " .. tostring(err)
+		warn("[Snipe] " .. name .. " tab failed to build: " .. tostring(err))
+	end
+end
+
+buildTab("Auto Shoot", function()
 shootTab:CreateSection("Auto shoot")
 
 shootTab:CreateToggle({
@@ -1363,7 +1377,9 @@ shootTab:CreateButton({
 })
 
 shootStatus = textBox(shootTab, "Shoot status", statusText())
+end)
 
+buildTab("Rare Watch", function()
 watchTab:CreateSection("Rare spawns")
 
 watchTab:CreateToggle({
@@ -1386,8 +1402,11 @@ watchTab:CreateButton({
 	end,
 })
 
+end)
+
 -- Unload goes first in the tab. A long tab needs scrolling, so a button
 -- at the bottom can sit out of sight. The top is always on screen.
+buildTab("Session unload", function()
 sessionTab:CreateSection("Unload")
 
 sessionTab:CreateButton({
@@ -1406,7 +1425,9 @@ sessionTab:CreateButton({
 })
 
 print("[Snipe] Session tab: Unload UI button added")
+end)
 
+buildTab("Inventory", function()
 invTab:CreateSection("Pets")
 
 textBox(invTab, "Auto Equip Best Pet", "Sends EggAction:FireServer(\"EquipBest\"). This is the same call the game's EQUIP BEST button in the Pets menu sends. Turn the toggle on and it repeats every 5 seconds.")
@@ -1476,7 +1497,9 @@ invTab:CreateButton({
 		notify("Sell", ok and ("sent - " .. tostring(result)) or tostring(result))
 	end,
 })
+end)
 
+buildTab("Training", function()
 trainTab:CreateSection("Auto 2x in training")
 
 trainTab:CreateToggle({
@@ -1504,10 +1527,12 @@ trainTab:CreateButton({
 	end,
 })
 
-local trainStatus = textBox(trainTab, "Training status", trainingText())
+trainStatus = textBox(trainTab, "Training status", trainingText())
 
 textBox(trainTab, "How it works", "The game gives x2 training points for a short time when you tap the x2 button. This sends the same call while you sit in training, so the 2x stays on. It does nothing outside training.")
+end)
 
+buildTab("Upgrades", function()
 upTab:CreateSection("Training area")
 
 upTab:CreateToggle({
@@ -1597,28 +1622,36 @@ upTab:CreateSlider({
 
 upTab:CreateSection("Status")
 
-local upgradeStatus = textBox(upTab, "Upgrades", upgradesText())
+upgradeStatus = textBox(upTab, "Upgrades", upgradesText())
 
 textBox(upTab, "How it works", "The script reads the price from the game tables. It sends a buy only when your money covers the price. The training area upgrade works only while you sit in training, like the game's own popup.")
+end)
 
+buildTab("Session", function()
 sessionTab:CreateSection("Session")
 
-local statusParagraph = textBox(sessionTab, "Status", statusText())
+statusParagraph = textBox(sessionTab, "Status", statusText())
 refreshStatus = function()
-	pcall(function()
-		statusParagraph:Set({ Title = "Status", Content = statusText() })
-	end)
+	if statusParagraph then
+		pcall(function()
+			statusParagraph:Set({ Title = "Status", Content = statusText() })
+		end)
+	end
 	if shootStatus then
 		pcall(function()
 			shootStatus:Set({ Title = "Shoot status", Content = statusText() })
 		end)
 	end
-	pcall(function()
-		trainStatus:Set({ Title = "Training status", Content = trainingText() })
-	end)
-	pcall(function()
-		upgradeStatus:Set({ Title = "Upgrades", Content = upgradesText() })
-	end)
+	if trainStatus then
+		pcall(function()
+			trainStatus:Set({ Title = "Training status", Content = trainingText() })
+		end)
+	end
+	if upgradeStatus then
+		pcall(function()
+			upgradeStatus:Set({ Title = "Upgrades", Content = upgradesText() })
+		end)
+	end
 end
 
 sessionTab:CreateButton({
@@ -1638,6 +1671,18 @@ sessionTab:CreateButton({
 })
 
 textBox(sessionTab, "About unload", "Unload UI closes the window and stops every loop. Run the router again to load it back.")
+end)
+
+if #buildErrors > 0 then
+	pcall(function()
+		Rayfield:Notify({
+			Title = "Some tabs failed to build",
+			Content = table.concat(buildErrors, "\n"),
+			Duration = 15,
+			Image = 4483362458,
+		})
+	end)
+end
 
 ---------------------------------------------------------------------------
 -- loops
