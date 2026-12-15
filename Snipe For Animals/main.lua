@@ -4,7 +4,9 @@
 	Shoot path is the one the game's own client uses (Client_Hunt fire()):
 		ShotFx:FireServer(hitPosition)
 		ShotTarget:FireServer(targetModel, hitPosition)
-		HerdShoot:FireServer(herdId, luckySnipeOn)
+		HerdShoot:FireServer(herdId, luckySnipeOn, shotSeq)
+	shotSeq counts animal shots per session, starting at 1. The
+	2026-12-15 game update made the server refuse shots without it.
 
 	Targets: models under workspace.HerdView with an attribute "HerdId".
 	Rarity:  Shared.Eggs.tierOf(name) + Shared.Eggs.TierRank (17 tiers).
@@ -54,8 +56,8 @@ local LocalPlayer = Players.LocalPlayer
 -- The loading screen shows these, so a re-run proves the new file loaded.
 ---------------------------------------------------------------------------
 
-local BUILD = "2026-12-15a"
-local CHANGES = "Shoot diagnostics on screen: the Auto Shoot tab now shows herd / shots / refused / reason live, shot remotes re-resolve if they load late, herd scan covers nested models - the game updated this morning, so the reason line says exactly what broke"
+local BUILD = "2026-12-15b"
+local CHANGES = "Fixed shooting after the game update: HerdShoot now carries the per-session shot sequence number the server requires - Auto Shoot tab status shows herd / shots / refused / reason live"
 
 -- Re-execution guard: one window per session.
 local shared = getgenv and getgenv() or _G
@@ -633,6 +635,13 @@ end
 -- shoot
 ---------------------------------------------------------------------------
 
+-- The game counts animal shots per session and sends the count as
+-- HerdShoot's third argument (Client_Hunt fire(): seq = seq + 1, then
+-- HerdShoot:FireServer(herdId, luckyOn, seq)). Since the 2026-12-15
+-- update the server refuses shots that arrive without it, so mirror the
+-- counter here.
+local shotSeq = 0
+
 local function shoot(target)
 	if not resolveShotRemotes() then
 		return false, "shot remotes missing: " .. table.concat(missingShotRemotes(), ", ")
@@ -649,10 +658,12 @@ local function shoot(target)
 		end)
 	end
 
+	shotSeq = shotSeq + 1
+	local seq = shotSeq
 	local ok = pcall(function()
 		ShotFx:FireServer(target.pos)
 		ShotTarget:FireServer(target.model, target.pos)
-		HerdShoot:FireServer(herdId, cfg.lucky)
+		HerdShoot:FireServer(herdId, cfg.lucky, seq)
 	end)
 	if not ok then
 		return false, "FireServer error"
