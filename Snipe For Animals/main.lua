@@ -3,10 +3,12 @@
 
 	Shoot path is the one the game's own client uses (Client_Hunt fire()):
 		ShotFx:FireServer(hitPosition)
-		ShotTarget:FireServer(targetModel, hitPosition)
 		HerdShoot:FireServer(herdId, luckySnipeOn, shotSeq)
-	shotSeq counts animal shots per session, starting at 1. The
-	2026-12-15 game update made the server refuse shots without it.
+	shotSeq counts animal shots per session. The 2026-12-15 game update
+	made the server refuse shots without it, and manual shots advance the
+	server's count, so the script counter starts high to stay ahead.
+	ShotTarget is the tagged-target path; the game does not fire it for
+	animals, and neither does this script.
 
 	Targets: models under workspace.HerdView with an attribute "HerdId".
 	Rarity:  Shared.Eggs.tierOf(name) + Shared.Eggs.TierRank (17 tiers).
@@ -56,8 +58,8 @@ local LocalPlayer = Players.LocalPlayer
 -- The loading screen shows these, so a re-run proves the new file loaded.
 ---------------------------------------------------------------------------
 
-local BUILD = "2026-12-15b"
-local CHANGES = "Fixed shooting after the game update: HerdShoot now carries the per-session shot sequence number the server requires - Auto Shoot tab status shows herd / shots / refused / reason live"
+local BUILD = "2026-12-15c"
+local CHANGES = "Gone fix: shot sequence counter starts high so manual shots cannot leave it behind the server count, and animal shots mirror the game exactly (ShotFx + HerdShoot, no ShotTarget)"
 
 -- Re-execution guard: one window per session.
 local shared = getgenv and getgenv() or _G
@@ -126,16 +128,15 @@ local function resolveShotRemotes()
 	if not ScopeUse then
 		ScopeUse = Remotes:FindFirstChild("ScopeUse")
 	end
-	return ShotFx ~= nil and ShotTarget ~= nil and HerdShoot ~= nil
+	return ShotFx ~= nil and HerdShoot ~= nil
 end
 
+-- Only the remotes an animal shot actually needs. ShotTarget is the
+-- tagged-target path and is not fired for animals.
 local function missingShotRemotes()
 	local missing = {}
 	if not ShotFx then
 		missing[#missing + 1] = "ShotFx"
-	end
-	if not ShotTarget then
-		missing[#missing + 1] = "ShotTarget"
 	end
 	if not HerdShoot then
 		missing[#missing + 1] = "HerdShoot"
@@ -638,9 +639,12 @@ end
 -- The game counts animal shots per session and sends the count as
 -- HerdShoot's third argument (Client_Hunt fire(): seq = seq + 1, then
 -- HerdShoot:FireServer(herdId, luckyOn, seq)). Since the 2026-12-15
--- update the server refuses shots that arrive without it, so mirror the
--- counter here.
-local shotSeq = 0
+-- update the server refuses shots that arrive without it. The counter
+-- starts high on purpose: manual shots earlier in the session advance
+-- the server's count, and a script counter starting at 1 then sits
+-- behind it and every shot is refused ("Gone"). A high base stays ahead
+-- of any manual count.
+local shotSeq = 100000
 
 local function shoot(target)
 	if not resolveShotRemotes() then
@@ -660,9 +664,11 @@ local function shoot(target)
 
 	shotSeq = shotSeq + 1
 	local seq = shotSeq
+	-- Mirror the game's herd path exactly: ShotFx, then HerdShoot.
+	-- ShotTarget belongs to the tagged-target path; the game does not
+	-- fire it for animals.
 	local ok = pcall(function()
 		ShotFx:FireServer(target.pos)
-		ShotTarget:FireServer(target.model, target.pos)
 		HerdShoot:FireServer(herdId, cfg.lucky, seq)
 	end)
 	if not ok then
@@ -804,7 +810,7 @@ local function statusText()
 			herdNote = " (HerdView empty)"
 		end
 	end
-	return ("herd %d%s | rarest here %d | reachZ %s | biome %s\nauto %s %.2fs | shots %d | caught %d | refused %d | last %s\nremotes %s | reason: %s"):format(
+	return ("herd %d%s | rarest here %d | reachZ %s | biome %s\nauto %s %.2fs | shots %d | caught %d | refused %d | last %s\nremotes %s | seq %d | reason: %s"):format(
 		#models,
 		herdNote,
 		rares,
@@ -817,6 +823,7 @@ local function statusText()
 		stats.refused,
 		stats.lastTarget,
 		#missing == 0 and "ok" or ("missing " .. table.concat(missing, ", ")),
+		shotSeq,
 		tostring(stats.lastReason)
 	)
 end
