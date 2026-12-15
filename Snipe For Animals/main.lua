@@ -58,8 +58,8 @@ local LocalPlayer = Players.LocalPlayer
 -- The loading screen shows these, so a re-run proves the new file loaded.
 ---------------------------------------------------------------------------
 
-local BUILD = "2026-12-15d"
-local CHANGES = "Each tab builds on its own now: one tab failing cannot blank the rest or stop the loops, and any build failure is shown on screen"
+local BUILD = "2026-12-15e"
+local CHANGES = "Gone fix: targets stay in the stages you can actually shoot into at your zoom, like manual shooting; leftover windows from earlier runs are cleared so tabs cannot look blank"
 
 -- Re-execution guard: one window per session.
 local shared = getgenv and getgenv() or _G
@@ -460,6 +460,52 @@ local function reachEdgeZ()
 	return nil
 end
 
+-- The stages the player can actually shoot into at the current zoom,
+-- computed the way the game computes them (Client_CaveWalkers
+-- reachStages): the stage at the reach edge and the stage one view
+-- distance behind it. HerdView also draws nearby stages for scenery;
+-- animals in those view-only stages are refused as "Gone", so the
+-- target pick stays inside the reach stages like manual shooting does.
+local function reachStages()
+	if not ScopeReach or not ScopeReach.stageAt then
+		return nil
+	end
+	local ok, stages = pcall(function()
+		local edge = ScopeReach.edge(ScopeReach.zoomOf(LocalPlayer))
+		if type(edge) ~= "number" then
+			return nil
+		end
+		local set = {}
+		local _, atEdge = ScopeReach.stageAt(edge - 0.01)
+		if atEdge then
+			set[atEdge] = true
+		end
+		local _, behind = ScopeReach.stageAt(edge - (ScopeReach.ViewDistance or 100))
+		if behind then
+			set[behind] = true
+		end
+		if next(set) == nil then
+			return nil
+		end
+		return set
+	end)
+	if ok then
+		return stages
+	end
+	return nil
+end
+
+local function stageNumberAt(z)
+	if not ScopeReach or not ScopeReach.stageAt or type(z) ~= "number" then
+		return nil
+	end
+	local ok, _, number = pcall(ScopeReach.stageAt, z)
+	if ok then
+		return number
+	end
+	return nil
+end
+
 local function inReach(position)
 	if not cfg.onlyInReach or not position then
 		return true
@@ -543,14 +589,20 @@ local function pickTarget()
 	local camera = Workspace.CurrentCamera
 	local origin = camera and camera.CFrame.Position or Vector3.zero
 
+	local stages = reachStages()
 	local reachable = {}
 	local blocked = 0
+	local viewOnly = 0
 
 	for _, model in ipairs(models) do
 		local position = aimPoint(model)
 		if position then
 			if not inReach(position) then
 				blocked = blocked + 1
+			elseif stages and not stages[stageNumberAt(position.Z)] then
+				-- Drawn for scenery, not in a stage the player can shoot
+				-- into at this zoom. The server refuses these as "Gone".
+				viewOnly = viewOnly + 1
 			else
 				local name = model.Name
 				local stage = stageOf(name)
@@ -569,8 +621,11 @@ local function pickTarget()
 	end
 
 	if #reachable == 0 then
+		if viewOnly > 0 and blocked == 0 then
+			return nil, ("%d animals on screen are in view-only stages (scope in / raise RANGE to shoot farther)"):format(viewOnly)
+		end
 		return nil, ("all %d animals out of reach (edge %s)"):format(
-			blocked,
+			blocked + viewOnly,
 			tostring(reachEdgeZ())
 		)
 	end
@@ -655,8 +710,12 @@ local function shoot(target)
 		return false, "model has no HerdId"
 	end
 
-	-- The server reads reach from ScopeUse. Max zoom is max reach.
-	if cfg.zoomHandshake and ScopeUse then
+	-- ScopeUse tells the server the RANGE slider position. Firing max
+	-- (1) while the client zoom is low inflates the reach edge, so the
+	-- pick chooses far animals the server does not have registered for
+	-- this player and refuses them as "Gone". Only initialize it when
+	-- the player has no zoom set yet; otherwise leave the real value.
+	if cfg.zoomHandshake and ScopeUse and LocalPlayer:GetAttribute("ScopeZoom") == nil then
 		pcall(function()
 			ScopeUse:FireServer(1)
 		end)
@@ -1200,10 +1259,91 @@ local function upgradesText()
 end
 
 ---------------------------------------------------------------------------
+-- teardown (defined before the UI so the instance registers early: a
+-- run that dies mid-build still gets cleaned up by the next run)
+---------------------------------------------------------------------------
+
+local Rayfield = nil
+
+local function destroy()
+	if unloaded then
+		return
+	end
+	unloaded = true
+	dead = true
+	cfg.autoShoot = false
+	cfg.autoEquip = false
+	cfg.autoSell = false
+	cfg.autoBoost = false
+	cfg.autoTrain = false
+	cfg.autoGun = false
+	cfg.autoBase = false
+
+	for _, connection in ipairs(conns) do
+		pcall(function()
+			connection:Disconnect()
+		end)
+	end
+	table.clear(conns)
+
+	if Rayfield then
+		pcall(function()
+			Rayfield:Destroy()
+		end)
+	end
+
+	if shared.SnipeForAnimalsMain and shared.SnipeForAnimalsMain.destroy == destroy then
+		shared.SnipeForAnimalsMain = nil
+	end
+	print("[Snipe] unloaded")
+end
+
+-- A previous run that died mid-build never registered itself, so its
+-- window can still be on screen covering this one - which looks like
+-- blank tabs no matter how fixed the new copy is. Destroy any leftover
+-- Snipe window before creating a fresh one.
+local function sweepStaleWindows()
+	local roots = {}
+	pcall(function()
+		table.insert(roots, game:GetService("CoreGui"))
+	end)
+	pcall(function()
+		table.insert(roots, LocalPlayer:WaitForChild("PlayerGui"))
+	end)
+	if type(gethui) == "function" then
+		pcall(function()
+			table.insert(roots, gethui())
+		end)
+	end
+	for _, root in ipairs(roots) do
+		if root then
+			for _, gui in ipairs(root:GetChildren()) do
+				if gui:IsA("ScreenGui") then
+					local stale = false
+					for _, descendant in ipairs(gui:GetDescendants()) do
+						if descendant:IsA("TextLabel") and string.find(descendant.Text, "Snipe For Animals", 1, true) then
+							stale = true
+							break
+						end
+					end
+					if stale then
+						pcall(function()
+							gui:Destroy()
+						end)
+					end
+				end
+			end
+		end
+	end
+end
+
+sweepStaleWindows()
+
+---------------------------------------------------------------------------
 -- Rayfield UI
 ---------------------------------------------------------------------------
 
-local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
+Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
 
 local Window = Rayfield:CreateWindow({
 	Name = "Snipe For Animals " .. BUILD,
@@ -1216,6 +1356,10 @@ local Window = Rayfield:CreateWindow({
 	},
 	KeySystem = false,
 })
+
+-- Register now, before building tabs, so the next run can always clean
+-- this window up even if construction fails partway.
+shared.SnipeForAnimalsMain = { destroy = destroy }
 
 notify = function(title, content)
 	pcall(function()
@@ -1337,7 +1481,7 @@ shootTab:CreateToggle({
 })
 
 shootTab:CreateToggle({
-	Name = "Zoom handshake (ScopeUse 1.0)",
+	Name = "Zoom handshake (init RANGE if unset)",
 	CurrentValue = true,
 	Flag = "ZoomHandshake",
 	Callback = function(value)
@@ -1777,43 +1921,6 @@ track(RunService.Heartbeat:Connect(function()
 		refreshStatus()
 	end
 end))
-
----------------------------------------------------------------------------
--- teardown
----------------------------------------------------------------------------
-
-local function destroy()
-	if unloaded then
-		return
-	end
-	unloaded = true
-	dead = true
-	cfg.autoShoot = false
-	cfg.autoEquip = false
-	cfg.autoSell = false
-	cfg.autoBoost = false
-	cfg.autoTrain = false
-	cfg.autoGun = false
-	cfg.autoBase = false
-
-	for _, connection in ipairs(conns) do
-		pcall(function()
-			connection:Disconnect()
-		end)
-	end
-	table.clear(conns)
-
-	pcall(function()
-		Rayfield:Destroy()
-	end)
-
-	if shared.SnipeForAnimalsMain and shared.SnipeForAnimalsMain.destroy == destroy then
-		shared.SnipeForAnimalsMain = nil
-	end
-	print("[Snipe] unloaded")
-end
-
-shared.SnipeForAnimalsMain = { destroy = destroy }
 
 print("[Snipe] build " .. BUILD .. " | " .. CHANGES)
 print("[Snipe] loaded | herd " .. #herdModels() .. " | line " .. tostring(onLine()))
